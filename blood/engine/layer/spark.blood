@@ -1,0 +1,1861 @@
+namespace ds.spark;
+
+// DSpark drafter of DeepSeek-V4.1-Flash-1214: after a confirmed token it guesses up to five more
+// in one pass over three small layers, from states tapped out of the main model.
+//
+// THE TAP. For every confirmed token, the main model hands over the input of layers 37, 38 and
+// 39 (dflash.target_layers, zero-based, used as they are), in this order:
+//
+//     state[k*n + i] = (x[0][i] + x[1][i] + x[2][i] + x[3][i]) / 4       k = 0, 1, 2, n = 5120
+//
+// x[s] are the four residual streams (Lane.x, [token][stream][n]) as they ENTER that layer, that
+// is after hc_post of the expert half of layer 36, 37 and 38. In ds.layer.layer it is Lane.x at
+// the top of the call, after Engram input if the layer has any (none of the three has). It is a
+// PLAIN mean of the streams: not weighted by Lane.pre, not normed, not what attention gets after
+// hc_pre and attn_norm, and not the layer's output. So the output of layer 39 is never needed.
+// inference/model.py, Transformer.forward: "the MTP head reads the attention input of its target
+// layers, not their output": main_hiddens.append(h.mean(dim=2)) just before layer(h, ..).
+// llama.cpp does the same (deepseek41.cpp, res->t_layer_inp[il] = build_hc_mean(inpL)).
+//
+// On the wire: [token][k][i] as little-endian BF16, Draft.width() = 2*3*n = 30720 bytes a token.
+// Nothing is lost by BF16: the first product (fc) rounds its input to BF16 in the reference too.
+//
+// POSITIONS. The token given to propose sits at position pos and has not been through the main
+// model yet, so the states of positions 0..pos-1 have been observed and that of pos has not.
+// The first guess is the token at pos + 1.
+// The block holds token at pos and four noise tokens after it, all five are computed together, and
+// every one of them attends to the last `window` observed positions and to the whole block.
+//
+// THREADS. As in layer.blood: every lane calls propose with the same arguments, and gets the same
+// answer. A Draft is shared by its lanes, so nothing in it needs `mut`; its insides are atomics.
+// observe and rewind are for one thread, while no lane is inside propose. They only copy: the
+// work for observed states is done by the lanes of the next propose, for those it can still see.
+// Meetings: 1 + 8 a layer (9 with more lanes than heads can keep busy) + 2 a guess, and 2 if there are new states.
+//
+// THE HEAD. The main model's output matrix is more than all else a draft reads. With the 2-bit copy of
+// quick.blood a draft reads the signs of all rows, and of the few rows that may still win the rest. What
+// a guess adds to the logits (the Markov head) is computed exactly for these, so both ways choose the
+// same tokens but for the margins of quick.blood, and a miss there costs a guess, never a wrong output. So
+// 3 sigma will do here: about one guess in a thousand differs, and far fewer rows are read than with 5.
+
+/// Settings of the drafter, from the dflash.* keys of its file.
+@derive(Copy)
+pub struct Hd {
+    layers: u64
+    n: u64
+    ff: u64
+    experts: u64
+    top: u64            // experts a token uses
+    heads: u64
+    head: u64
+    rank: u64
+    groups: u64
+    out_rank: u64
+    window: u64
+    sinkhorn: u64
+    hc_eps: f32
+    eps: f32
+    rot: u64
+    rope_base: f32
+    scale: f32          // of the expert weights
+    clamp: f32
+    block: u64
+    noise: u64
+    taps: u64           // main model layers whose input is observed
+    markov: u64
+    vocab: u64
+}
+
+pub struct Draft {
+    hp: Hd
+    lanes: u64
+    team: std.sync.Barrier
+    tree: experts.Tree                  // for pinned lanes: they meet here instead. The caller sets it
+    held: u64                           // bytes of weights in memory
+    taps: Vec<u64>                      // main model layers whose input is observed, in order
+    priv data: std.bytes.Bytes
+    priv layers: Vec<[ds.Tensor; 33]>   // by the slots of ds.Layer.t
+    priv packs: Vec<Vec<u8>>            // [layer] routed experts, gate, down, up of each, as moe.pack4 or experts.fast_pack lays them out
+    priv kind: u64                      // of these: experts.FILE4, BITS3, BITS4 or BITS8
+    priv fc: ds.Tensor
+    priv enc_norm: ds.Tensor
+    priv w1: ds.Tensor
+    priv w2: ds.Tensor
+    priv conf: ds.Tensor
+    priv out_norm: ds.Tensor
+    priv reach: Vec<f32>                // [vocab] length of each row of w2: no Markov bias exceeds it times that of the w1 row
+    priv markov: ds.quick.Markov        // instead of these two: bounds from the products themselves, if asked for
+    priv tall: Vec<f32>                 // the largest reach of each strip of the 2-bit copy; empty without one
+    priv tally: Vec<std.sync.Atomic<u64>>   // since the start, see Tally
+    // Rings by position, for every chat: what was observed, and the keys made from it.
+    priv cap: u64
+    priv chat: std.sync.Atomic<u64>         // the one everything is about now
+    priv state: Vec<std.sync.Atomic<u16>>   // [chat][position mod cap][taps*n] BF16
+    priv keys: Vec<std.sync.Atomic<u32>>    // [chat][layer][position mod cap][head]
+    priv low: Vec<std.sync.Atomic<u64>>     // [chat] states of positions low..seen are here
+    priv seen: Vec<std.sync.Atomic<u64>>
+    priv from: Vec<std.sync.Atomic<u64>>    // [chat] keys of positions from..upto are here
+    priv upto: Vec<std.sync.Atomic<u64>>
+    // Work between two meetings.
+    priv jobs: Vec<std.sync.Atomic<u64>>
+    priv f: Vec<std.sync.Atomic<u32>>
+    priv hid: Vec<std.sync.Atomic<u16>>     // [token][ff] hidden values of the shared expert
+    priv blocks: Vec<experts.Block>
+    priv quit: std.sync.Atomic<u64>         // lane 0 says so before a meeting: this draft is given up
+}
+
+priv const NARROW: f32 = 0.6    // of the margins of quick.blood
+priv const JOBS: u64 = 12       // counters a layer uses
+
+/// What all drafts read, to know what one costs.
+@derive(Copy)
+pub struct Tally {
+    drafts: u64
+    guesses: u64
+    catchup_ns: u64     // time spent fusing new states so far (DSpine2)
+    states: u64         // observed tokens whose keys were made
+    experts: u64        // routed experts, each once a layer and draft
+    rows: u64           // rows of the output matrix, besides the 2-bit copy
+    strips: u64         // strips whose lower bits were read
+    biases: u64         // rows of the Markov head
+    bounds: u64         // strips whose rows were looked up in the table of the Markov head
+    wrong: u64          // guesses that were not those of the whole matrix; counted by --head check only
+    bytes: u64          // weights read in all, each once a draft
+}
+
+priv const A_DRAFT: u64 = 0
+priv const A_GUESS: u64 = 1
+priv const A_STATE: u64 = 2
+priv const AN_EXPERT: u64 = 3
+priv const A_ROW: u64 = 4
+priv const A_STRIP: u64 = 5
+priv const A_BIAS: u64 = 6
+priv const A_WRONG: u64 = 7
+priv const A_BOUND: u64 = 8
+
+priv fn count(d: Draft, what: u64, n: u64) { let _ = d.tally[what].fetch_add(n, .Relaxed) }
+
+pub fn Draft.tally(d: Draft, m: ds.Model) -> Tally {
+    let v = [d.tally[i].load(.Relaxed) for i in 0..9]
+    let h = d.hp
+    let fixed = d.out_norm.len + d.conf.len
+    let keys: u64 = 0
+    for l in 0..h.layers {
+        for s in 0..ds.T_COUNT { if s < ds.T_EXP_GATE || s > ds.T_EXP_UP { fixed += d.layers[l][s].len } }
+        keys += d.layers[l][ds.T_KV].len
+    }
+    // The keys of new states come from a matrix the draft reads anyway, but earlier.
+    let once = if v[A_STATE] > 0 { d.fc.len + keys } else { 0 }
+    let head = if m.quick.len() > 0 && m.head != ds.quick.CHECK { m.quick.len()/2 + 4*h.vocab } else { m.out.len }
+    let sizes = v[A_DRAFT]*(fixed + once + head) + v[AN_EXPERT]*(d.packs[0].len()/h.experts)
+              + v[A_ROW]*2*h.n + v[A_BIAS]*2*h.markov + v[A_STRIP]*(m.quick.len()/2/std.num.max(ds.quick.strips(h.vocab), 1u64))
+              + v[A_GUESS]*2*d.markov.all + v[A_BOUND]*ds.quick.ROWS
+    Tally { catchup_ns: 0, drafts: v[0], guesses: v[1], states: v[2], experts: v[3], rows: v[4], strips: v[5], biases: v[6], bounds: v[8], wrong: v[7], bytes: sizes }
+}
+
+@inline(always)
+priv fn get(f: [std.sync.Atomic<u32>], at: u64) -> f32 { std.f32.from_bits(f[at].load(.Relaxed)) }
+
+@inline(always)
+priv fn put(f: [std.sync.Atomic<u32>], at: u64, v: f32) { f[at].store(v.to_bits(), .Relaxed) }
+
+// ---- loading ----
+
+priv fn need(head: [u8], name: str) -> u64 fails { ds.BadModel } {
+    if gguf.get_u32(head, "dflash.$name") is .Some(v) { return v.to_u64() }
+    fail ds.BadModel { what: "drafter: missing $name" }
+}
+
+priv fn need_f(head: [u8], name: str) -> f32 fails { ds.BadModel } {
+    if gguf.get_f32(head, "dflash.$name") is .Some(v) { return v }
+    fail ds.BadModel { what: "drafter: missing $name" }
+}
+
+/// The 32-bit numbers of an array.
+priv fn list(head: [u8], name: str) -> Vec<u32> fails { ds.BadModel } {
+    if gguf.find_kv(head, "dflash.$name") is .Some(e) {
+        if e.as_array_info(head) is .Some(a) { return [std.bytes.load_u32_le(head, a.data_offset + 4*i) for i in 0..a.count] }
+    }
+    fail ds.BadModel { what: "drafter: missing array $name" }
+}
+
+priv fn check(ok: bool, what: str) fails { ds.BadModel } { if !ok { fail ds.BadModel { what: "drafter: $what" } } }
+
+priv fn shaped(t: ds.Tensor, cols: u64, rows: u64, what: str) fails { ds.BadModel } {
+    let len = if t.kind == Q8_0 { cols*rows/32*34 } else if t.kind == ds.F32 { 4*cols*rows } else { 2*cols*rows }
+    check((t.kind == ds.F32 || t.kind == ds.BF16 || (t.kind == Q8_0 && cols % 32 == 0)) && t.cols == cols && t.rows == rows && t.len == len, "type or shape of $what")?
+}
+
+/// llama.cpp's 8 bits: of every 32 values of a row a half float and 32 signed bytes that it scales. A file
+/// that has these is widened, or packed to what the options say, as it is read.
+priv const Q8_0: u32 = 8
+
+/// count rows of a BF16 or Q8_0 matrix from first on, as BF16, behind what is in out.
+priv fn plain_rows(files: [i32], t: ds.Tensor, first: u64, count: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    if t.kind == ds.BF16 { return ds.parts.pread(files, t.at + 2*first*t.cols, 2*count*t.cols, mut out) }
+    let row = t.cols/32*34
+    let raw = std.bytes.Bytes.with_capacity(count*row)
+    if !ds.parts.pread(files, t.at + first*row, count*row, mut raw) { return false }
+    let d: [u8] = raw.view_of()
+    for b in 0..(count*t.cols/32) {
+        let k = ds.num.unhalf(std.bytes.load_u16_le(d, 34*b))
+        for i in 0..32 { out.push_u16_le(ds.num.bf(k*(((d[34*b + 2 + i].to_i32() + 128) & 255) - 128).to_f32())) }
+    }
+    true
+}
+
+/// A tensor of the file as it is, or if it is Q8_0 widened to kind, BF16 or F32.
+priv fn fetch_wide(files: [i32], t: ds.Tensor, kind: u32, mut data: std.bytes.Bytes) -> ds.Tensor needs { std.sys.Fs } fails { ds.BadModel } {
+    if t.kind != Q8_0 { return ds.fetch(files, t, mut data)? }
+    let at = data.len()
+    let some = std.bytes.Bytes.with_capacity(2*t.cols)
+    for r in 0..t.rows {
+        some.truncate(0)
+        if !plain_rows(files, t, r, 1, mut some) { fail ds.BadModel { what: "short read of the drafter" } }
+        if kind == ds.BF16 { data.push_bytes(some.view_of()) }
+        else { for i in 0..t.cols { data.push_u32_le(ds.num.wbf(some.view_of(), 2*i).to_bits()) } }
+    }
+    ds.Tensor { at, len: data.len() - at, kind, cols: t.cols, rows: t.rows }
+}
+
+/// Whether matrix can put a tensor into 4 bits.
+priv fn fits4(t: ds.Tensor) -> bool { (t.kind == ds.BF16 || t.kind == Q8_0) && t.cols % 32 == 0 && t.rows % 16 == 0 }
+
+/// The matrix t in 4 bits, as ds.load.projection_as does it for the main model but for rows of any length: those of fc are longest.
+priv fn matrix4(files: [i32], name: str, t: ds.Tensor, mut data: std.bytes.Bytes) -> ds.Tensor
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel } {
+    let size = experts.fast_size(experts.BITS4, 16, t.cols)
+    let out = Vec.filled<u8>(t.rows/16*size, 0)
+    if !pack_rows(files, t, experts.BITS4, mut out) { fail ds.BadModel { what: "short read of $name, or a weight that is not finite" } }
+    let at = data.len()
+    data.push_bytes(out)
+    ds.Tensor { at, len: out.len(), kind: ds.num.F4, cols: t.cols, rows: t.rows }
+}
+
+/// All rows of a BF16 or Q8_0 matrix into strips of experts.fast_pack.
+priv fn pack_rows(files: [i32], t: ds.Tensor, kind: u64, mut out: [u8]) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let bad = std.sync.Atomic.new<u32>(0)
+    ds.parts.expect_reads(files, [t.at], t.len)
+    std.tasks.par_for_chunks_mut(mut out, experts.fast_size(kind, 16, t.cols), |s: u64, mut part: [u8]| -> () {
+        let buf = std.bytes.Bytes.with_capacity(32*t.cols)
+        if !plain_rows(files, t, 16*s, 16, mut buf) || !experts.fast_pack(buf.view_of(), kind, t.cols, mut part) { bad.store(1, .Relaxed) }
+    })
+    bad.load(.Relaxed) == 0
+}
+
+/// Ways to load the drafter, all off unless asked for.
+@derive(Copy)
+pub struct Options {
+    markov: u64         // --markov-table: ds.quick.MARKOV_OFF, MARKOV_STRIP or MARKOV_FULL
+    quant: u64          // --spark-quant: one of these three
+}
+
+pub const AS_FILE: u64 = 0      // bf16: as the file has them, in 8 bits where that loses nothing
+pub const FAST4: u64 = 1        // fast4: fc, the attention matrices and the shared expert in 4 bits (experts.fast_pack)
+pub const FAST4_R3: u64 = 2     // fast4_r3: besides, the routed experts in 3 bits (experts.fast_pack3)
+
+/// Empty means the default, which is off and bf16.
+pub fn Options.parse(markov: str, quant: str) -> Options fails { ds.BadModel } {
+    let q = if quant == "" || quant == "bf16" { AS_FILE } else if quant == "fast4" { FAST4 } else if quant == "fast4_r3" { FAST4_R3 }
+            else { fail ds.BadModel { what: "expected spark-quant bf16, fast4 or fast4_r3, got $quant" } }
+    if q != AS_FILE && !experts.fast_available() { fail ds.BadModel { what: "spark-quant $quant on a host without AVX-512 VBMI and VNNI" } }
+    Options { markov: ds.quick.markov_mode(markov)?, quant: q }
+}
+
+/// From BLOOD_MARKOV_TABLE and BLOOD_SPARK_QUANT, for programs without options of their own.
+pub fn Options.from_env() -> Options needs { std.sys.Fs } fails { ds.BadModel } {
+    Options.parse(ds.quick.setting("BLOOD_MARKOV_TABLE="), ds.quick.setting("BLOOD_SPARK_QUANT="))?
+}
+
+/// What the options take besides the file.
+pub fn Options.bytes(o: Options, vocab: u64) -> u64 { ds.quick.markov_bytes(vocab, o.markov) }
+
+/// Memory that can be had now, or 0 if the system does not say.
+priv fn free_memory() -> u64 needs { std.sys.Fs } {
+    let raw: Vec<u8> = std.sys.Fs.read("/proc/meminfo") ?? []
+    for line in std.text.from_utf8_lossy(raw).split("\n") {
+        if !line.starts_with("MemAvailable:") { continue }
+        for word in line.split(" ") { let kb = std.num.parse_u64(word) ?? 0; if kb > 0 { return kb*1024 } }
+    }
+    0
+}
+
+/// Loads the drafter at path. m is the main model, of which it uses the token table and the output
+/// matrix: m.embd and m.out have to be loaded (ds.Want.embd and head_out), the layers do not matter.
+/// back: how far rewind can go back without losing part of the window.
+pub fn Draft.open(path: str, m: ds.Model, lanes: u64, max_pos: u64, back: u64) -> Draft
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel, std.sys.IoError } { Draft.with_chats(path, m, lanes, max_pos, back, 1, Options.from_env()?)? }
+
+/// The same for several texts side by side, one draft after the other (turn_to).
+pub fn Draft.with_chats(path: str, m: ds.Model, lanes: u64, max_pos: u64, back: u64, chats: u64, options: Options) -> Draft
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel, std.sys.IoError } {
+    let r = ds.parts.Parts.open(path)?
+    let head: [u8] = r.list[0].head.clone()
+    let taps = [v.to_u64() for v in list(head, "target_layers")?]
+    let clamp: f32 = 10.0
+    for name in ["swiglu_clamp_exp", "swiglu_clamp_shexp"] {
+        for v in list(head, name)? { check(std.f32.from_bits(v) == clamp, "$name is not 10")? }
+    }
+    let w1 = r.span("markov_w1.weight")?
+    let hp = Hd {
+        layers: need(head, "block_count")?,
+        n: need(head, "embedding_length")?,
+        ff: need(head, "expert_feed_forward_length")?,
+        experts: need(head, "expert_count")?,
+        top: need(head, "expert_used_count")?,
+        heads: need(head, "attention.head_count")?,
+        head: need(head, "attention.key_length")?,
+        rank: need(head, "attention.q_lora_rank")?,
+        groups: need(head, "attention.output_group_count")?,
+        out_rank: need(head, "attention.output_lora_rank")?,
+        window: need(head, "attention.sliding_window")?,
+        sinkhorn: need(head, "hyper_connection.sinkhorn_iterations")?,
+        hc_eps: need_f(head, "hyper_connection.epsilon")?,
+        eps: need_f(head, "attention.layer_norm_rms_epsilon")?,
+        rot: need(head, "rope.dimension_count")?,
+        rope_base: need_f(head, "rope.freq_base")?,
+        scale: need_f(head, "expert_weights_scale")?,
+        clamp,
+        block: need(head, "block_size")?,
+        noise: (gguf.get_u32(head, "tokenizer.ggml.mask_token_id") ?? std.u32.MAX).to_u64(),
+        taps: taps.len(),
+        markov: w1.cols,
+        vocab: w1.rows,
+    }
+    let n = hp.n
+    check(need(head, "hyper_connection.count")? == ds.HC, "it does not have ${ds.HC} streams")?
+    check(gguf.get_bool(head, "dflash.hyper_connection.single_pass") ?? false, "hyper_connection.single_pass is not set")?
+    check(gguf.get_bool(head, "dflash.sample_from_anchor") ?? false, "sample_from_anchor is not set")?
+    check(hp.layers > 0 && hp.block > 0 && hp.window > 0 && hp.taps > 0 && hp.sinkhorn > 0, "an empty setting")?
+    check(hp.top > 0 && hp.top <= hp.experts && hp.experts < 65536, "number of experts")?
+    check(n > 0 && hp.ff > 0 && n % 32 == 0 && hp.ff % 32 == 0 && n <= 5120 && hp.ff <= 5120, "width")?
+    check(hp.groups > 0 && hp.heads*hp.head % hp.groups == 0 && hp.rot <= hp.head && hp.rot % 2 == 0, "head sizes")?
+    check(hp.noise < hp.vocab, "no mask_token_id within the vocabulary")?
+    check(m.hp.n == n && m.hp.vocab == hp.vocab, "it is for a model of width $n with ${hp.vocab} tokens, not ${m.hp.n} with ${m.hp.vocab}")?
+    check(m.embd.len > 0 && m.out.len > 0, "the main model's token table and output matrix are not loaded")?
+    shaped(m.embd, n, hp.vocab, "token_embd.weight")?
+    shaped(m.out, n, hp.vocab, "output.weight")?
+
+    let layers: Vec<[ds.Tensor; 33]> = []
+    let routed: Vec<[ds.Tensor; 3]> = []
+    let hw = hp.heads*hp.head
+    let ow = hp.groups*hp.out_rank
+    let wide = ds.HC*n
+    let none = ds.Tensor { at: 0, len: 0, kind: 0, cols: 0, rows: 0 }
+    let total: u64 = 0
+    for l in 0..hp.layers {
+        let t = [none; 33]
+        for s in 0..ds.T_COUNT {
+            if s >= ds.T_COMP_KV && s <= ds.T_ENGRAM_GATE { continue }
+            t[s] = r.span(ds.slot_name(l, s))?
+            if s < ds.T_EXP_GATE || s > ds.T_EXP_UP { total += t[s].len }
+        }
+        let want: [(u64, u64, u64); 21] = [(ds.T_ATTN_NORM, n, 1), (ds.T_SINKS, hp.heads, 1), (ds.T_Q_A, n, hp.rank),
+            (ds.T_Q_A_NORM, hp.rank, 1), (ds.T_Q_B, hp.rank, hw), (ds.T_KV, n, hp.head), (ds.T_KV_NORM, hp.head, 1),
+            (ds.T_OUT_A, hw/hp.groups, ow), (ds.T_OUT_B, ow, n), (ds.T_HC_ATTN_FN, wide, ds.MIX), (ds.T_HC_ATTN_BASE, ds.MIX, 1),
+            (ds.T_HC_ATTN_SCALE, 3, 1), (ds.T_HC_FFN_FN, wide, ds.MIX), (ds.T_HC_FFN_BASE, ds.MIX, 1), (ds.T_HC_FFN_SCALE, 3, 1),
+            (ds.T_GATE_INP, n, hp.experts), (ds.T_PROBS_B, hp.experts, 1), (ds.T_FFN_NORM, n, 1), (ds.T_SH_GATE, n, hp.ff),
+            (ds.T_SH_DOWN, hp.ff, n), (ds.T_SH_UP, n, hp.ff)]
+        for w in want {
+            let (s, cols, rows) = w
+            shaped(t[s], cols, rows, ds.slot_name(l, s))?
+            let product = matrix_slot(s)
+            check(t[s].kind == Q8_0 || t[s].kind == (if product { ds.BF16 } else { ds.F32 }), "type of ${ds.slot_name(l, s)}")?
+        }
+        for s in ds.T_EXP_GATE..(ds.T_EXP_UP + 1) {
+            let cols = if s == ds.T_EXP_DOWN { hp.ff } else { n }
+            let bytes: u64 = if t[s].kind == Q8_0 { 34 } else { 17 }
+            check((t[s].kind == ds.MXFP4 || t[s].kind == Q8_0) && t[s].cols == cols && t[s].len == hp.experts*(n*hp.ff/32*bytes), "type or shape of ${ds.slot_name(l, s)}")?
+            check(t[s].kind == (if l == 0 { t[ds.T_EXP_GATE].kind } else { routed[0][0].kind }), "the experts are of more than one type")?
+        }
+        routed.push([t[ds.T_EXP_GATE], t[ds.T_EXP_DOWN], t[ds.T_EXP_UP]])
+        layers.push(t)
+    }
+    let fc = r.span("fc.weight")?
+    let enc_norm = r.span("enc.output_norm.weight")?
+    let w2 = r.span("markov_w2.weight")?
+    let conf = r.span("conf_proj.weight")?
+    let out_norm = r.span("output_norm.weight")?
+    shaped(fc, hp.taps*n, n, "fc.weight")?
+    shaped(w1, hp.markov, hp.vocab, "markov_w1.weight")?
+    shaped(w2, hp.markov, hp.vocab, "markov_w2.weight")?
+    shaped(conf, n + hp.markov, 1, "conf_proj.weight")?
+    shaped(enc_norm, n, 1, "enc.output_norm.weight")?
+    shaped(out_norm, n, 1, "output_norm.weight")?
+    check(fc.kind != ds.F32 && w1.kind != ds.F32 && w2.kind != ds.F32 && enc_norm.kind != ds.BF16 && out_norm.kind != ds.BF16, "type of a tensor outside the layers")?
+
+    total += fc.len + enc_norm.len + w1.len + w2.len + conf.len + out_norm.len
+    let data = std.bytes.Bytes.with_capacity(total)
+    let packs: Vec<Vec<u8>> = []
+    let files = r.files.clone()
+    // Q8_0 has no block with few enough sizes of weights for 3 bits.
+    let kind = if routed[0][0].kind == Q8_0 { if options.quant == AS_FILE { experts.BITS8 } else { experts.BITS4 } }
+               else if options.quant == FAST4_R3 { experts.BITS3 } else { experts.FILE4 }
+    check(kind == experts.FILE4 || experts.fast_available(), "experts in Q8_0 need AVX-512 VBMI and VNNI")?
+    check(kind == experts.FILE4 || clamp == 10.0, "the fast experts clamp at 10")?
+    for l in 0..hp.layers {
+        for s in 0..ds.T_COUNT {
+            if s >= ds.T_EXP_GATE && s <= ds.T_EXP_UP { continue }
+            let t = layers[l][s]
+            if options.quant != AS_FILE && t.kind != ds.F32 && matrix_slot(s) && fits4(t) {
+                layers[l][s] = matrix4(files, ds.slot_name(l, s), t, mut data)?
+                continue
+            }
+            if t.kind == Q8_0 { layers[l][s] = fetch_wide(files, t, if matrix_slot(s) { ds.BF16 } else { ds.F32 }, mut data)?; continue }
+            // The shared expert to 8 bits, from which the converter widened it. Weights that never had 8 bits stay as they are.
+            if s >= ds.T_SH_GATE && ds.num.ZEN && n % 64 == 0 && hp.ff % 64 == 0 {
+                let count = t.len/2
+                let some = Vec.filled<u8>(count + count/1024, 0)
+                let fits = try { ds.load.shared_matrix(files, t.at, count, t.cols, false, mut some)?; true } catch { ds.BadModel { .. } => false }
+                if fits {
+                    layers[l][s] = ds.Tensor { at: data.len(), len: some.len(), kind: ds.moe.PACKED8, cols: t.cols, rows: t.rows }
+                    data.push_bytes(some)
+                    continue
+                }
+            }
+            layers[l][s] = ds.load.projection(files, ds.slot_name(l, s), t, mut data)?
+        }
+        packs.push(routed_experts(files, hp, routed[l], kind)?)
+    }
+    fc = if options.quant != AS_FILE && fits4(fc) { matrix4(files, "fc.weight", fc, mut data)? } else { fetch_wide(files, fc, ds.BF16, mut data)? }
+    enc_norm = fetch_wide(files, enc_norm, ds.F32, mut data)?
+    w1 = fetch_wide(files, w1, ds.BF16, mut data)?
+    w2 = fetch_wide(files, w2, ds.BF16, mut data)?
+    conf = fetch_wide(files, conf, ds.BF16, mut data)?
+    out_norm = fetch_wide(files, out_norm, ds.F32, mut data)?
+    for fd in files { if fd >= 0 { std.sys.Fs.close(std.os.from_raw(fd)) ?? () } }
+
+    let reach = Vec.filled<f32>(hp.vocab, 0.0)
+    let bytes: [u8] = data.view_of()
+    for v in 0..hp.vocab {
+        let sum: f32 = 0.0
+        for i in 0..hp.markov { let x = ds.num.wbf(bytes, w2.at + 2*(v*hp.markov + i)); sum += x*x }
+        reach[v] = std.f32.sqrt(sum)*1.001
+    }
+    let tall: Vec<f32> = []
+    if m.quick.len() > 0 {
+        tall = Vec.filled<f32>(ds.quick.strips(hp.vocab), 0.0)
+        for v in 0..hp.vocab { tall[v/ds.quick.ROWS] = std.f32.max(tall[v/ds.quick.ROWS], reach[v]) }
+    }
+    let need = options.bytes(hp.vocab)
+    let free = free_memory()
+    check(need == 0 || free == 0 || need < free, "the table of the Markov head takes ${need/1000000} MB, but only ${free/1000000} MB of memory are free")?
+    let markov = ds.quick.Markov.build(bytes, w1.at, w2.at, hp.markov, hp.vocab, options.markov)
+    // As --head check compares guesses, it compares these.
+    if m.head == ds.quick.CHECK { check(markov.below(bytes, w1.at, w2.at, hp.markov, hp.vocab) == 0, "a bound of the Markov table is below its product")? }
+    let held = data.len() + markov.d.len()
+    for p in packs { held += p.len() }
+    // Never more than max_pos, so a short run does not pay for a long window.
+    let cap = std.num.min(hp.window + back, max_pos + 1)
+    let b = hp.block
+    let place = Place.of(hp, lanes, cap)
+    Draft {
+        hp, lanes, team: std.sync.Barrier.new(lanes), tree: experts.Tree.none(), held, taps, data, layers, packs, kind, fc, enc_norm, w1, w2, conf, out_norm, reach, cap,
+        tall, markov: move markov, tally: [std.sync.Atomic.new<u64>(0) for i in 0..9],
+        chat: std.sync.Atomic.new<u64>(0),
+        state: [std.sync.Atomic.new<u16>(0) for i in 0..(chats*cap*hp.taps*n)],
+        keys: [std.sync.Atomic.new<u32>(0) for i in 0..(chats*hp.layers*cap*hp.head)],
+        low: [std.sync.Atomic.new<u64>(0) for i in 0..chats], seen: [std.sync.Atomic.new<u64>(0) for i in 0..chats],
+        from: [std.sync.Atomic.new<u64>(0) for i in 0..chats], upto: [std.sync.Atomic.new<u64>(0) for i in 0..chats],
+        jobs: [std.sync.Atomic.new<u64>(0) for i in 0..(4 + JOBS*hp.layers)],
+        f: [std.sync.Atomic.new<u32>(0) for i in 0..place.end],
+        hid: [std.sync.Atomic.new<u16>(0) for i in 0..(b*hp.ff)],
+        blocks: experts.draft_blocks(b*(n/32 + hp.top*(hp.ff/32))),
+        quit: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+/// The slots of matrices that the file has in BF16.
+priv fn matrix_slot(s: u64) -> bool {
+    s == ds.T_Q_A || s == ds.T_Q_B || s == ds.T_KV || s == ds.T_OUT_A || s == ds.T_OUT_B || s >= ds.T_SH_GATE
+}
+
+/// The routed experts of a layer from the file into strips of 16 rows, as ds.load.experts does for the
+/// main model's 384. kind: FILE4 for those of the exact kernels, or one of experts_fast.blood.
+priv fn routed_experts(files: [i32], hp: Hd, x: [ds.Tensor; 3], kind: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel } {
+    let eight = x[0].kind == Q8_0
+    let one = hp.n*hp.ff/32*(if eight { 34u64 } else { 17u64 })
+    let sz4 = experts.fast_size(kind, hp.ff, hp.n)      // of each of the three
+    let data = Vec.filled<u8>(hp.experts*3*sz4, 0)
+    let bad = std.sync.Atomic.new<u32>(0)
+    let lead = std.tasks.Tasks.width()
+    std.tasks.par_for_chunks_mut(mut data, 3*sz4, |e: u64, mut out: [u8]| -> () {
+        if one >= 1048576 && e + lead < hp.experts { ds.parts.expect_reads(files, [x[s].at + (e + lead)*one for s in 0..3], one) }
+        let buf = std.bytes.Bytes.with_capacity(one)
+        for s in 0..3 {
+            buf.truncate(0)
+            let rows = if s == 1 { hp.n } else { hp.ff }
+            if eight {
+                // The experts are one matrix with many rows. Strip by strip, as an expert takes much more room in BF16.
+                let step = experts.fast_size(kind, 16, hp.n*hp.ff/rows)
+                for j in 0..(rows/16) {
+                    buf.truncate(0)
+                    if !plain_rows(files, x[s], e*rows + 16*j, 16, mut buf)
+                       || !experts.fast_pack(buf.view_of(), kind, hp.n*hp.ff/rows, mut out[(s*sz4 + j*step)..(s*sz4 + (j + 1)*step)]) { bad.store(1, .Relaxed); return }
+                }
+                continue
+            }
+            if !ds.parts.pread(files, x[s].at + e*one, one, mut buf) { bad.store(1, .Relaxed); return }
+            if kind == experts.BITS3 {
+                let full = Vec.filled<u8>(hp.n*hp.ff/2 + hp.n*hp.ff/32, 0)
+                ds.moe.pack4(buf.view_of(), 0, rows, hp.n*hp.ff/rows, mut full, 0)
+                experts.fast_pack3(full, rows, hp.n*hp.ff/rows, mut out[(s*sz4)..((s + 1)*sz4)])
+                continue
+            }
+            ds.moe.pack4(buf.view_of(), 0, rows, hp.n*hp.ff/rows, mut out, s*sz4)
+        }
+    })
+    if bad.load(.Relaxed) != 0 { fail ds.BadModel { what: "short read of an expert of the drafter, or a weight that is not finite" } }
+    data
+}
+
+/// Where the results of each step are in Draft.f. Steps that never overlap in time still have places of their own.
+@derive(Copy)
+priv struct Place { fc: u64, kv: u64, front: u64, qb: u64, att: u64, outa: u64, outb: u64, route: u64, moe: u64, best: u64, end: u64 }
+
+priv fn Place.of(h: Hd, lanes: u64, cap: u64) -> Place {
+    let b = h.block
+    let fc: u64 = 0
+    let kv = fc + std.num.min(h.window, cap)*h.n
+    let front = kv + h.layers*std.num.min(h.window, cap)*h.head
+    let qb = front + b*(h.rank + h.head + ds.MIX)
+    let att = qb + b*h.heads*h.head
+    let outa = att + b*h.heads*h.head
+    let outb = outa + b*h.groups*h.out_rank
+    let route = outb + b*h.n
+    let moe = route + b*(h.experts + ds.MIX)
+    let best = moe + b*h.n
+    Place { fc, kv, front, qb, att, outa, outb, route, moe, best, end: best + 4*lanes }
+}
+
+// ---- observing ----
+
+/// Bytes of tapped state per token.
+pub fn Draft.width(d: Draft) -> u64 { 2*d.hp.taps*d.hp.n }
+
+/// Appends the mean of the streams of token t in x [token][stream][n], as BF16: the part of a
+/// token's state that comes from one tapped layer. Call it with Lane.x before that layer runs.
+pub fn tap(x: [f32], n: u64, t: u64, mut out: std.bytes.Bytes) {
+    let at = t*ds.HC*n
+    for i in 0..n {
+        let sum = x[at + i]
+        for s in 1..ds.HC { sum += x[at + s*n + i] }
+        out.push_u16_le(ds.num.bf(sum*0.25))
+    }
+}
+
+/// All that follows is about this chat. One lane says so, while no other is in here.
+pub fn Draft.turn_to(d: Draft, chat: u64) {
+    assert chat < d.seen.len()
+    d.chat.store(chat, .Relaxed)
+}
+
+/// Confirmed tokens' tapped states, in order: state has nt*width() bytes for positions pos..pos+nt.
+/// If some of them were observed before, the new ones replace them and everything after them.
+/// Skipping positions is allowed; the window is then only what follows the gap.
+pub fn Draft.observe(d: Draft, pos: u64, nt: u64, state: [u8]) {
+    let c = d.chat.load(.Relaxed)
+    let w = d.hp.taps*d.hp.n
+    assert state.len() == 2*nt*w
+    if nt == 0 { return }
+    d.rewind(pos)
+    if d.seen[c].load(.Relaxed) != pos { d.low[c].store(pos, .Relaxed) }
+    let first = if nt > d.cap { nt - d.cap } else { 0 }
+    for t in first..nt {
+        let to = (c*d.cap + (pos + t) % d.cap)*w
+        for i in 0..w { d.state[to + i].store(std.bytes.load_u16_le(state, 2*(t*w + i)), .Relaxed) }
+    }
+    let end = pos + nt
+    d.seen[c].store(end, .Relaxed)
+    if end > d.cap { d.low[c].store(std.num.max(d.low[c].load(.Relaxed), end - d.cap), .Relaxed) }
+}
+
+/// Forget everything from pos on. pos 0 starts a new text.
+pub fn Draft.rewind(d: Draft, pos: u64) {
+    let c = d.chat.load(.Relaxed)
+    if pos >= d.seen[c].load(.Relaxed) { return }
+    d.seen[c].store(pos, .Relaxed)
+    d.upto[c].store(std.num.min(d.upto[c].load(.Relaxed), pos), .Relaxed)
+    // Nothing that is left is worth keeping: positions before low are overwritten.
+    if pos <= d.low[c].load(.Relaxed) { d.low[c].store(if pos == 0 { 0 } else { pos }, .Relaxed) }
+}
+
+/// How many positions have been observed.
+pub fn Draft.seen(d: Draft) -> u64 { d.seen[d.chat.load(.Relaxed)].load(.Relaxed) }
+
+// ---- arithmetic. Faithful to the reference, but not bit for bit: a wrong guess costs time only ----
+
+priv fn dot(a: [f32], b: [f32], n: u64) -> f32 {
+    let c = [std.simd.f32x8.splat(0.0); 4]
+    let i: u64 = 0
+    while i + 32 <= n {
+        for j in 0..4 { c[j] = std.simd.f32x8.load_slice(a, i + 8*j).fma(std.simd.f32x8.load_slice(b, i + 8*j), c[j]) }
+        i += 32
+    }
+    let sum = std.simd.f32x8.reduce_add((c[0] + c[1]) + (c[2] + c[3]))
+    for j in i..n { sum = std.f32.fma(a[j], b[j], sum) }
+    sum
+}
+
+/// y += x*k
+priv fn add_scaled(x: [f32], k: f32, n: u64, mut y: [f32], at: u64) {
+    let v = std.simd.f32x8.splat(k)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.load_slice(x, i).fma(v, std.simd.f32x8.load_slice(y, at + i)).store_slice(mut y, at + i)
+        i += 8
+    }
+    for j in i..n { y[at + j] = std.f32.fma(x[j], k, y[at + j]) }
+}
+
+priv fn rms_scale(x: [f32], n: u64, eps: f32) -> f32 {
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let to = std.num.min(n, i + 1024)
+        sum += dot(x[i..to], x[i..to], to - i).to_f64()
+        i = to
+    }
+    1.0 / std.f32.sqrt((sum/n.to_f64()).to_f32() + eps)
+}
+
+/// rms norm of x times the weights at w.
+priv fn norm(x: [f32], n: u64, eps: f32, data: [u8], w: u64, mut out: [f32], at: u64) {
+    let k = rms_scale(x, n, eps)
+    let v = std.simd.f32x8.splat(k)
+    let i: u64 = 0
+    while i + 8 <= n {
+        (std.simd.f32x8.load_slice(x, i)*v*std.simd.f32x8.load(data, w + 4*i)).store_slice(mut out, at + i)
+        i += 8
+    }
+    for j in i..n { out[at + j] = x[j]*k*ds.num.wf(data, w + 4*j) }
+}
+
+/// Weighted sum of the four streams of one token.
+priv fn collapse(x: [f32], n: u64, w: [f32], mut out: [f32], at: u64) {
+    for i in 0..n { out[at + i] = 0.0 }
+    for s in 0..ds.HC { add_scaled(x[(s*n)..((s + 1)*n)], w[s], n, mut out, at) }
+}
+
+/// New streams of one token, in place: the sublayer output y times post plus the old streams mixed by comb.
+priv fn expand(y: [f32], n: u64, mix: [f32], mut x: [f32]) {
+    // Draft.open requires a multiple of 32. Read all four streams before writing any.
+    let i: u64 = 0
+    while i < n {
+        let a = std.simd.f32x8.load_slice(x, i)
+        let b = std.simd.f32x8.load_slice(x, n + i)
+        let c = std.simd.f32x8.load_slice(x, 2*n + i)
+        let e = std.simd.f32x8.load_slice(x, 3*n + i)
+        let v = std.simd.f32x8.load_slice(y, i)
+        for j in 0..4 {
+            let r = v.fma(std.simd.f32x8.splat(mix[4 + j]), std.simd.f32x8.splat(0.0))
+            r = a.fma(std.simd.f32x8.splat(mix[8 + j]), r)
+            r = b.fma(std.simd.f32x8.splat(mix[12 + j]), r)
+            r = c.fma(std.simd.f32x8.splat(mix[16 + j]), r)
+            r = e.fma(std.simd.f32x8.splat(mix[20 + j]), r)
+            r.store_slice(mut x, j*n + i)
+        }
+        i += 8
+    }
+
+}
+
+/// Pre weights [0..4), post weights [4..8) and stream mixing [8..24) from the 24 products of the
+/// normed streams: the second half of ds.layer.mixes, which has the comments.
+priv fn mix_of(h: Hd, d: [u8], raw: [f32], base: u64, scale: u64, mut out: [f32]) {
+    let s0 = ds.num.wf(d, scale)
+    let s1 = ds.num.wf(d, scale + 4)
+    let s2 = ds.num.wf(d, scale + 8)
+    for s in 0..4 {
+        out[s] = ds.num.sigmoid(raw[s]*s0 + ds.num.wf(d, base + 4*s)) + h.hc_eps
+        out[4 + s] = ds.num.sigmoid(raw[4 + s]*s1 + ds.num.wf(d, base + 4*(4 + s)))*2.0
+    }
+    let c = [0.0f32; 16]
+    for s in 0..4 {
+        let max = std.f32.from_bits(0xff800000)
+        for i in (4*s)..(4*s + 4) { c[i] = raw[8 + i]*s2 + ds.num.wf(d, base + 4*(8 + i)); max = std.f32.max(max, c[i]) }
+        let sum: f32 = 0.0
+        for i in (4*s)..(4*s + 4) { c[i] = ds.libm.expf(c[i] - max); sum += c[i] }
+        for i in (4*s)..(4*s + 4) { c[i] = c[i]/sum + h.hc_eps }
+    }
+    for round in 0..(2*h.sinkhorn - 1) {
+        // Even rounds scale each destination, odd rounds each source.
+        let (a, b): (u64, u64) = if (round & 1) == 0 { (1, 4) } else { (4, 1) }
+        for i in 0..4 {
+            let sum = h.hc_eps
+            for j in 0..4 { sum += c[a*i + b*j] }
+            for j in 0..4 { c[a*i + b*j] = c[a*i + b*j]/sum }
+        }
+    }
+    for i in 0..16 { out[8 + i] = c[i] }
+}
+
+/// Cosines and sines of position p, alternating. Each frequency straight from its power, as DeepSeek
+/// computes them. ds.num.rope multiplies its way from one to the next; the error that gathers there
+/// changes the rounding of enough keys to change a guess now and then.
+priv fn angles(h: Hd, p: u64, mut out: [f32], at: u64) {
+    let i: u64 = 0
+    while i < h.rot {
+        let a = p.to_f32()*ds.libm.powf(h.rope_base, -(i.to_f32()/h.rot.to_f32()))
+        out[at + i] = ds.libm.cosf(a)
+        out[at + i + 1] = ds.libm.sinf(a)
+        i += 2
+    }
+}
+
+/// Rotates the last rot values of a head.
+priv fn turn(h: Hd, table: [f32], back: bool, mut x: [f32]) {
+    let at = h.head - h.rot
+    let i: u64 = 0
+    while i < h.rot {
+        let c = table[i]
+        let s = if back { -table[i + 1] } else { table[i + 1] }
+        let a = x[at + i]
+        let b = x[at + i + 1]
+        x[at + i] = a*c - b*s
+        x[at + i + 1] = a*s + b*c
+        i += 2
+    }
+}
+
+/// The top experts of one token, highest score plus bias first, and their weights.
+priv fn route(h: Hd, d: [u8], bias: u64, logits: [f32], mut ids: [u64], mut w: [f32]) {
+    let score = [std.f32.sqrt(ds.moe.softplus(logits[e])) for e in 0..h.experts]
+    let sum: f32 = 0.0
+    for k in 0..h.top {
+        let best = h.experts
+        let top: f32 = 0.0
+        for e in 0..h.experts {
+            let v = score[e] + ds.num.wf(d, bias + 4*e)
+            let taken = false
+            for j in 0..k { taken = taken || ids[j] == e }
+            if !taken && (best == h.experts || v > top) { best = e; top = v }
+        }
+        ids[k] = best
+        sum += score[best]
+    }
+    for k in 0..h.top { w[k] = score[ids[k]]/(sum + 1e-20)*h.scale }
+}
+
+/// Rows a lane takes at a time: few enough that none waits long for the last one, and what the kernels
+/// do in one go.
+priv fn grain(t: ds.Tensor, lanes: u64) -> u64 {
+    let step: u64 = if t.kind == ds.num.F4 { 16 } else if t.kind == ds.moe.PACKED8 { 8 } else { 2 }
+    std.num.clamp(t.rows/(4*lanes)/step*step, step, 32u64)
+}
+
+/// Rows of a product claimed chunk by chunk, for all tokens of x at once, so that weights are read once.
+/// The result of token t and row r goes to out + t*stride + r.
+priv fn product(d: Draft, job: u64, t: ds.Tensor, x: ds.num.Many, out: u64, stride: u64, mut tmp: ds.num.Tmp) {
+    let chunk = grain(t, d.lanes)
+    let y = Vec.filled<f32>(x.nt*chunk, 0.0)
+    loop {
+        let lo = d.jobs[job].fetch_add(chunk, .Relaxed)
+        if lo >= t.rows { break }
+        let hi = std.num.min(t.rows, lo + chunk)
+        ds.num.many(d.data.view_of(), t, x, lo, hi, mut y, chunk, mut tmp)
+        for k in 0..x.nt { ds.num.give(y[(k*chunk)..(k*chunk + hi - lo)], d.f[(out + k*stride + lo)..(out + k*stride + hi)]) }
+    }
+}
+
+/// The 24 products behind the mixing weights of every token, by row, from streams x [token][4n].
+priv fn mix_products(d: Draft, job: u64, fn_at: u64, x: [f32], scales: [f32], nt: u64, out: u64, stride: u64) {
+    let wide = ds.HC*d.hp.n
+    loop {
+        let j = d.jobs[job].fetch_add(1, .Relaxed)
+        if j >= ds.MIX { break }
+        for t in 0..nt {
+            put(d.f, out + t*stride + j, scales[t]*ds.num.dot_f32(d.data.view_of(), fn_at + 4*j*wide, x[(t*wide)..((t + 1)*wide)], wide))
+        }
+    }
+}
+
+// ---- drafting ----
+
+priv fn meet(d: Draft, lane: u64) { experts.gather(d.tree, d.team, lane) }
+
+/// Whether the lanes are too many to share the work of a few tokens by heads and large tiles.
+priv fn crowded(d: Draft) -> bool { 2*d.lanes > d.hp.heads }
+
+/// Keys of the observed positions the window of pos reaches and that have none yet: enc.output_norm(fc(state))
+/// is the input of the key projection of every layer. Two meetings, or none.
+priv fn catch_up(d: Draft, lane: u64, pos: u64, mut tmp: ds.num.Tmp) -> (u64, u64) {
+    let h = d.hp
+    let n = h.n
+    let data: [u8] = d.data.view_of()
+    let c = d.chat.load(.Relaxed)
+    let end = std.num.min(pos, d.seen[c].load(.Relaxed))
+    let start = std.num.min(end, std.num.max(d.low[c].load(.Relaxed), if pos > h.window { pos - h.window } else { 0 }))
+    let from = d.from[c].load(.Relaxed)
+    let upto = d.upto[c].load(.Relaxed)
+    let joins = start >= from && start <= upto
+    let first = if joins { std.num.max(start, std.num.min(upto, end)) } else { start }
+    if first == end { return (start, end) }
+    let nt = end - first
+    if lane == 0 { count(d, A_STATE, nt) }
+    let place = Place.of(h, d.lanes, d.cap)
+    let w = h.taps*n
+    let x = Vec.filled<u16>(nt*w, 0)
+    for t in 0..nt {
+        let at = (c*d.cap + (first + t) % d.cap)*w
+        ds.num.take_half(d.state[at..(at + w)], mut x[(t*w)..((t + 1)*w)])
+    }
+    product(d, 0, d.fc, ds.num.Many.of(x, w, nt, [d.fc.kind]), place.fc, n, mut tmp)
+    meet(d, lane)
+    let y = Vec.filled<f32>(n, 0.0)
+    let z = Vec.filled<f32>(n, 0.0)
+    let enc = Vec.filled<u16>(nt*n, 0)
+    for t in 0..nt {
+        ds.num.take(d.f[(place.fc + t*n)..(place.fc + (t + 1)*n)], mut y[0..n])
+        norm(y, n, h.eps, data, d.enc_norm.at, mut z, 0)
+        ds.num.round_bf(z[0..n], mut enc[(t*n)..((t + 1)*n)])
+    }
+    let many = ds.num.Many.of(enc, n, nt, [d.layers[l][ds.T_KV].kind for l in 0..h.layers])
+    for l in 0..h.layers { product(d, 4 + l*JOBS, d.layers[l][ds.T_KV], many, place.kv + l*nt*h.head, h.head, mut tmp) }
+    meet(d, lane)
+    // Published by the first meeting of the first layer.
+    let table = Vec.filled<f32>(h.rot, 0.0)
+    loop {
+        let j = d.jobs[1].fetch_add(1, .Relaxed)
+        if j >= nt*h.layers { break }
+        let t = j / h.layers
+        let l = j % h.layers
+        for i in 0..h.head { y[i] = get(d.f, place.kv + (l*nt + t)*h.head + i) }
+        norm(y, h.head, h.eps, data, d.layers[l][ds.T_KV_NORM].at, mut z, 0)
+        angles(h, first + t, mut table, 0)
+        turn(h, table, false, mut z)
+        let to = ((c*h.layers + l)*d.cap + (first + t) % d.cap)*h.head
+        for i in 0..h.head { put(d.keys, to + i, ds.num.unhalf(ds.num.half(z[i]))) }
+    }
+    if lane == 0 {
+        // Nobody reads these two again before the next propose.
+        let oldest = if joins { from } else { start }
+        d.from[c].store(std.num.max(oldest, if end > d.cap { end - d.cap } else { 0 }), .Relaxed)
+        d.upto[c].store(std.num.max(end, if joins { upto } else { 0 }), .Relaxed)
+    }
+    (start, end)
+}
+
+/// Up to n greedy guesses for the tokens after `token`, which is confirmed and sits at position pos.
+/// conf: for each guess how likely it is to be accepted, 0 to 1, given that those before it are.
+/// All lanes call it with the same arguments and get the same result. n is at most hp.block.
+pub fn Draft.propose(d: Draft, m: ds.Model, lane: u64, token: u64, pos: u64, n: u64, mut out: Vec<u64>, mut conf: Vec<f32>) {
+    // quit is 0 between drafts, so this never stops.
+    let _ = d.propose_while(m, lane, token, pos, n, d.quit, 0, mut out, mut conf)
+}
+
+/// The same, but it gives up between two layers and returns false, with no guesses, once lane 0 has seen
+/// that `news` is no longer `old`. What was observed stays. The other lanes do not look at news and old.
+pub fn Draft.propose_while(d: Draft, m: ds.Model, lane: u64, token: u64, pos: u64, n: u64, news: std.sync.Atomic<u64>, old: u64,
+                           mut out: Vec<u64>, mut conf: Vec<f32>) -> bool {
+    out.clear()
+    conf.clear()
+    if n == 0 { return true }
+    let h = d.hp
+    assert n <= h.block && token < h.vocab && lane < d.lanes
+    if lane == 0 {
+        d.quit.store(0, .Relaxed)
+        for j in 0..d.jobs.len() { d.jobs[j].store(0, .Relaxed) }
+    }
+    meet(d, lane)
+    let data: [u8] = d.data.view_of()
+    let place = Place.of(h, d.lanes, d.cap)
+    let tmp = ds.num.Tmp.new()
+    let (first, end) = catch_up(d, lane, pos, mut tmp)
+
+    let nt = h.block
+    let w = h.n
+    let wide = ds.HC*w
+    let x = Vec.filled<f32>(nt*wide, 0.0)
+    for t in 0..nt {
+        let id = if t == 0 { token } else { h.noise }
+        for i in 0..w {
+            let v = if m.embd.kind == ds.BF16 { ds.num.wbf(m.data.view_of(), m.embd.at + 2*(id*w + i)) }
+                    else { ds.num.wf(m.data.view_of(), m.embd.at + 4*(id*w + i)) }
+            for s in 0..ds.HC { x[(t*ds.HC + s)*w + i] = v }
+        }
+    }
+    let table = Vec.filled<f32>(nt*h.rot, 0.0)
+    for t in 0..nt { angles(h, pos + t, mut table, t*h.rot) }
+    let pre = Vec.filled<f32>(nt*ds.HC, 0.0)
+    for t in 0..nt { pre[t*ds.HC] = 1.0 }
+    for l in 0..h.layers {
+        layer(d, l, lane, first, end, table, place, mut x, mut pre, n, mut tmp)
+        // The lanes have to agree, so one of them looks and tells the others.
+        if lane == 0 && news.load(.Acquire) != old { d.quit.store(1, .Relaxed) }
+        meet(d, lane)
+        if d.quit.load(.Relaxed) != 0 { return false }
+    }
+
+    // Output head, for the positions asked for. Each lane keeps the rows it computed.
+    let cur = Vec.filled<f32>(n*w, 0.0)
+    let xn = Vec.filled<f32>(w, 0.0)
+    let xb = Vec.filled<u16>(n*w, 0)
+    for t in 0..n {
+        collapse(x[(t*wide)..((t + 1)*wide)], w, pre[(t*ds.HC)..((t + 1)*ds.HC)], mut cur, t*w)
+        norm(cur[(t*w)..((t + 1)*w)], w, h.eps, data, d.out_norm.at, mut xn, 0)
+        ds.num.round_bf(xn[0..w], mut xb[(t*w)..((t + 1)*w)])
+    }
+    if lane == 0 { count(d, A_DRAFT, 1); count(d, A_GUESS, n) }
+    if m.quick.len() == 0 { whole_head(d, m, lane, token, n, cur, xb, place.best, mut out, mut conf, mut tmp); return true }
+    short_head(d, m, lane, token, n, cur, xb, place.best, mut out, mut conf, mut tmp)
+    if m.head == ds.quick.CHECK {
+        let short = out.clone()
+        out.clear()
+        conf.clear()
+        whole_head(d, m, lane, token, n, cur, xb, place.best, mut out, mut conf, mut tmp)
+        if lane == 0 { for t in 0..n { if short[t] != out[t] { count(d, A_WRONG, 1) } } }
+    }
+    true
+}
+
+/// How sure the drafter is of the guess after `last`, from the head's input x; e gets the w1 row of last. Also a bound for the length of e.
+priv fn trust(d: Draft, x: [f32], last: u64, mut e: Vec<u16>) -> (f32, f32) {
+    let data: [u8] = d.data.view_of()
+    let len: f32 = 0.0
+    for i in 0..d.hp.markov {
+        e[i] = std.bytes.load_u16_le(data, d.w1.at + 2*(last*d.hp.markov + i))
+        len += ds.num.unbf(e[i])*ds.num.unbf(e[i])
+    }
+    let sure: f32 = if d.conf.kind == ds.BF16 { conf_bf(d, x, e) } else { conf_f(d, x, e) }
+    (ds.num.sigmoid(sure), std.f32.sqrt(len)*1.001)
+}
+
+/// The best row of all lanes, from the best of each at d.f[at..]. Two lanes never write and read here at a time.
+priv fn best_of(d: Draft, lane: u64, at: u64, mut top: f32, mut best: u64) {
+    put(d.f, at + 2*lane, top)
+    d.f[at + 2*lane + 1].store(best.to_u32(), .Relaxed)
+    meet(d, lane)
+    for k in 0..d.lanes {
+        let v = get(d.f, at + 2*k)
+        let id = d.f[at + 2*k + 1].load(.Relaxed).to_u64()
+        if v > top || (v == top && id < best) { top = v; best = id }
+    }
+}
+
+/// The guesses for states xb, whose unrounded forms are cur, with every row of the output matrix.
+priv fn whole_head(d: Draft, m: ds.Model, lane: u64, token: u64, n: u64, cur: [f32], xb: [u16], at: u64,
+                   mut out: Vec<u64>, mut conf: Vec<f32>, mut tmp: ds.num.Tmp) {
+    let h = d.hp
+    let w = h.n
+    let data: [u8] = d.data.view_of()
+    let many = ds.num.Many.new(xb, w, n)
+    let chunk = ds.quick.ROWS       // the strips of the table
+    let mine: Vec<u64> = []
+    let logits: Vec<f32> = []       // [chunk of mine][position][row]
+    let y = Vec.filled<f32>(n*chunk, 0.0)
+    loop {
+        let lo = d.jobs[2].fetch_add(chunk, .Relaxed)
+        if lo >= h.vocab { break }
+        ds.num.many(m.data.view_of(), m.out, many, lo, std.num.min(h.vocab, lo + chunk), mut y, chunk, mut tmp)
+        mine.push(lo)
+        for v in y { logits.push(v) }
+    }
+    // Each guess depends on the one before it through the Markov head only: logits + w2*w1[previous].
+    // Rows that cannot win even with the largest bias their length allows are not looked at.
+    // To check the bounds of the table it must not use them.
+    let table = if m.head == ds.quick.CHECK { ds.quick.MARKOV_OFF } else { d.markov.mode }
+    let bounds: u64 = 0
+    let more = [0.0f32; 64]
+    let crest = Vec.filled<f32>(mine.len(), 0.0)        // the largest plain logit of each chunk
+    let e = Vec.filled<u16>(h.markov, 0)
+    let last = token
+    for t in 0..n {
+        let (sure, len) = trust(d, cur[(t*w)..((t + 1)*w)], last, mut e)
+        conf.push(sure)
+        // The largest plain logit first, as a good value to beat.
+        let top = std.f32.from_bits(0xff800000)
+        let best = std.u32.MAX.to_u64()
+        for c in 0..mine.len() {
+            let row = logits[((c*n + t)*chunk)..((c*n + t + 1)*chunk)]
+            crest[c] = std.f32.from_bits(0xff800000)
+            for r in 0..std.num.min(chunk, h.vocab - mine[c]) {
+                if row[r] > crest[c] { crest[c] = row[r] }
+                if row[r] > top { top = row[r]; best = mine[c] + r }
+            }
+        }
+        if mine.len() > 0 && best < h.vocab { top += ds.num.dot_bf(data, d.w2.at + 2*best*h.markov, e, h.markov) }
+        for c in 0..mine.len() {
+            let row = logits[((c*n + t)*chunk)..((c*n + t + 1)*chunk)]
+            let strip = mine[c]/ds.quick.ROWS
+            if table != ds.quick.MARKOV_OFF && crest[c] + d.markov.peak(last, strip) < top { continue }
+            if table == ds.quick.MARKOV_FULL { d.markov.bounds(last, strip, mut more); bounds += 1 }
+            for r in 0..std.num.min(chunk, h.vocab - mine[c]) {
+                let id = mine[c] + r
+                if row[r] + (if table == ds.quick.MARKOV_FULL { more[r] } else { d.reach[id]*len }) < top || id == best { continue }
+                let v = row[r] + ds.num.dot_bf(data, d.w2.at + 2*id*h.markov, e, h.markov)
+                if v > top || (v == top && id < best) { top = v; best = id }
+            }
+        }
+        best_of(d, lane, at, mut top, mut best)
+        // The other lanes write their next result only after this lane has read this one: two sets would do, a meeting is simpler.
+        meet(d, lane)
+        last = if best < h.vocab { best } else { 0 }
+        out.push(last)
+    }
+    if bounds > 0 { count(d, A_BOUND, bounds) }
+}
+
+/// The same guesses from the 2-bit copy and a few rows.
+priv fn short_head(d: Draft, m: ds.Model, lane: u64, token: u64, n: u64, cur: [f32], xb: [u16], at: u64,
+                   mut out: Vec<u64>, mut conf: Vec<f32>, mut tmp: ds.num.Tmp) {
+    let h = d.hp
+    let w = h.n
+    let data: [u8] = d.data.view_of()
+    let size = ds.quick.ROWS
+    let all = ds.quick.strips(h.vocab)
+    let ninf = std.f32.from_bits(0xff800000)
+    let states = [ds.quick.State.of(xb[(t*w)..((t + 1)*w)]) for t in 0..n]
+    for t in 0..n { states[t].margin *= NARROW; states[t].slack *= NARROW }
+    let ones = [ds.num.Many.new(xb[(t*w)..((t + 1)*w)], w, 1) for t in 0..n]
+    let mine: Vec<u64> = []
+    // [strip of mine][position][row of the strip]: the estimate, and the most the logit may be.
+    let est: Vec<f32> = []
+    let most: Vec<f32> = []
+    let peaks: Vec<f32> = []        // the largest of each
+    let fine: Vec<bool> = []        // the lower bits are in
+    let e1 = Vec.filled<f32>(size, 0.0)
+    let m1 = Vec.filled<f32>(size, 0.0)
+    loop {
+        let lo = d.jobs[3].fetch_add(ds.quick.CLAIM, .Relaxed)
+        if lo >= all { break }
+        for s in lo..std.num.min(all, lo + ds.quick.CLAIM) {
+            mine.push(s)
+            for t in 0..n {
+                let (a, b) = ds.quick.scan(m.quick, w, s, false, states[t], mut e1, mut m1)
+                for v in e1 { est.push(v) }
+                for v in m1 { most.push(v) }
+                peaks.push(a)
+                peaks.push(b)
+                fine.push(false)
+            }
+        }
+    }
+    let e = Vec.filled<u16>(h.markov, 0)
+    let one = [0.0f32; 1]
+    let last = token
+    let rows: u64 = 0
+    let strips: u64 = 0
+    let biases: u64 = 0
+    let bounds: u64 = 0
+    let table = d.markov.mode
+    let more = [0.0f32; 64]
+    for t in 0..n {
+        let (sure, len) = trust(d, cur[(t*w)..((t + 1)*w)], last, mut e)
+        conf.push(sure)
+        // A good value to beat: the row with the best estimate of each lane, exactly.
+        let high = ninf
+        let first = h.vocab
+        for i in 0..mine.len() {
+            let c = i*n + t
+            if peaks[2*c] <= high { continue }
+            for j in 0..size {
+                let id = size*mine[i] + ds.quick.place(j)
+                if est[size*c + j] > high && id < h.vocab { high = est[size*c + j]; first = id }
+            }
+        }
+        let top = ninf
+        let best = std.u32.MAX.to_u64()
+        if first < h.vocab {
+            ds.num.many(m.data.view_of(), m.out, ones[t], first, first + 1, mut one, 1, mut tmp)
+            top = one[0] + ds.num.dot_bf(data, d.w2.at + 2*first*h.markov, e, h.markov)
+            best = first
+            rows += 1
+            biases += 1
+        }
+        best_of(d, lane, at, mut top, mut best)
+        for i in 0..mine.len() {
+            let c = i*n + t
+            // Not below, so that a state with NaN looks at every row.
+            let peak = if table == ds.quick.MARKOV_OFF { d.tall[mine[i]]*len } else { d.markov.peak(last, mine[i]) }
+            if peaks[2*c + 1] + peak < top { continue }
+            if table == ds.quick.MARKOV_FULL { d.markov.bounds(last, mine[i], mut more); bounds += 1 }
+            let left: Vec<u64> = []
+            let bias: Vec<f32> = []
+            for j in 0..size {
+                let id = size*mine[i] + ds.quick.place(j)
+                if id >= h.vocab || id == best || id == first { continue }
+                // Never below the product, so whatever stands here, the same rows are left after the next line but one.
+                let above = if table == ds.quick.MARKOV_FULL { more[ds.quick.place(j)] }
+                            else if table == ds.quick.MARKOV_STRIP { std.f32.min(peak, d.reach[id]*len) } else { d.reach[id]*len }
+                if most[size*c + j] + above < top { continue }
+                let v = ds.num.dot_bf(data, d.w2.at + 2*id*h.markov, e, h.markov)
+                biases += 1
+                if most[size*c + j] + v < top { continue }
+                left.push(j)
+                bias.push(v)
+            }
+            // The lower bits of a strip are as many bytes as four of its rows.
+            if left.len() > 4 && !fine[c] {
+                let _ = ds.quick.scan(m.quick, w, all + mine[i], true, states[t], mut est[(size*c)..(size*(c + 1))], mut most[(size*c)..(size*(c + 1))])
+                fine[c] = true
+                strips += 1
+            }
+            for k in 0..left.len() {
+                if most[size*c + left[k]] + bias[k] < top { continue }
+                let id = size*mine[i] + ds.quick.place(left[k])
+                ds.num.many(m.data.view_of(), m.out, ones[t], id, id + 1, mut one, 1, mut tmp)
+                rows += 1
+                let v = one[0] + bias[k]
+                if v > top || (v == top && id < best) { top = v; best = id }
+            }
+        }
+        // Places of their own, as others may still be reading the values to beat.
+        best_of(d, lane, at + 2*d.lanes, mut top, mut best)
+        last = if best < h.vocab { best } else { 0 }
+        out.push(last)
+    }
+    count(d, A_ROW, rows)
+    count(d, A_STRIP, strips)
+    count(d, A_BIAS, biases)
+    if bounds > 0 { count(d, A_BOUND, bounds) }
+    meet(d, lane)
+}
+
+priv fn conf_f(d: Draft, x: [f32], e: [u16]) -> f32 {
+    let n = d.hp.n
+    let sum = ds.num.dot_f32(d.data.view_of(), d.conf.at, x, n)
+    for i in 0..e.len() { sum += ds.num.wf(d.data.view_of(), d.conf.at + 4*(n + i))*ds.num.unbf(e[i]) }
+    sum
+}
+
+priv fn conf_bf(d: Draft, x: [f32], e: [u16]) -> f32 {
+    let n = d.hp.n
+    let sum: f32 = 0.0
+    for i in 0..n { sum += ds.num.wbf(d.data.view_of(), d.conf.at + 2*i)*x[i] }
+    for i in 0..e.len() { sum += ds.num.wbf(d.data.view_of(), d.conf.at + 2*(n + i))*ds.num.unbf(e[i]) }
+    sum
+}
+
+/// One layer on the whole block, as step list of layer.blood without compressed rows. first..end: the
+/// observed positions attention sees besides the block. Seven meetings.
+priv fn layer(d: Draft, l: u64, lane: u64, first: u64, end: u64, table: [f32], place: Place,
+              mut x: [f32], mut pre: [f32], requested: u64, mut tmp: ds.num.Tmp) {
+    let h = d.hp
+    let data: [u8] = d.data.view_of()
+    let t = d.layers[l]
+    let nt = h.block
+    let n = h.n
+    let wide = ds.HC*n
+    let chat = d.chat.load(.Relaxed)
+    let job = 4 + l*JOBS            // the first counter belongs to catch_up
+    let cur = Vec.filled<f32>(n, 0.0)
+    let xn = Vec.filled<f32>(std.num.max(n, h.rank), 0.0)
+    let xb = Vec.filled<u16>(nt*n, 0)
+    let scales = Vec.filled<f32>(nt, 0.0)
+
+    // Meeting 1: query and key projections, and the products behind the attention mixes, which are needed after attention.
+    for k in 0..nt {
+        let s = x[(k*wide)..((k + 1)*wide)]
+        scales[k] = rms_scale(s, wide, h.eps)
+        collapse(s, n, pre[(k*ds.HC)..((k + 1)*ds.HC)], mut cur, 0)
+        norm(cur, n, h.eps, data, t[ds.T_ATTN_NORM].at, mut xn, 0)
+        ds.num.round_bf(xn[0..n], mut xb[(k*n)..((k + 1)*n)])
+    }
+    let many = ds.num.Many.of(xb, n, nt, [t[ds.T_Q_A].kind, t[ds.T_KV].kind])
+    let fw = h.rank + h.head + ds.MIX
+    product(d, job + 1, t[ds.T_Q_A], many, place.front, fw, mut tmp)
+    product(d, job + 2, t[ds.T_KV], many, place.front + h.rank, fw, mut tmp)
+    mix_products(d, job + 3, t[ds.T_HC_ATTN_FN].at, x, scales, nt, place.front + h.rank + h.head, fw)
+    meet(d, lane)
+    let raw = Vec.filled<f32>(ds.MIX, 0.0)
+    let mix_a = Vec.filled<f32>(nt*ds.MIX, 0.0)
+    let part = Vec.filled<f32>(std.num.max(h.rank, h.head), 0.0)
+    let qr = Vec.filled<u16>(nt*h.rank, 0)
+    let seen = end - first
+    let keys = Vec.filled<f32>((seen + nt)*h.head, 0.0)
+    for p in 0..seen {
+        let at = ((chat*h.layers + l)*d.cap + (first + p) % d.cap)*h.head
+        ds.num.take(d.keys[at..(at + h.head)], mut keys[(p*h.head)..((p + 1)*h.head)])
+    }
+    for k in 0..nt {
+        let at = place.front + k*fw
+        for i in 0..ds.MIX { raw[i] = get(d.f, at + h.rank + h.head + i) }
+        mix_of(h, data, raw, t[ds.T_HC_ATTN_BASE].at, t[ds.T_HC_ATTN_SCALE].at, mut mix_a[(k*ds.MIX)..((k + 1)*ds.MIX)])
+        for i in 0..h.rank { part[i] = get(d.f, at + i) }
+        norm(part, h.rank, h.eps, data, t[ds.T_Q_A_NORM].at, mut xn, 0)
+        for i in 0..h.rank { qr[k*h.rank + i] = ds.num.bf(xn[i]) }
+        for i in 0..h.head { part[i] = get(d.f, at + h.rank + i) }
+        let to = (seen + k)*h.head
+        norm(part, h.head, h.eps, data, t[ds.T_KV_NORM].at, mut keys, to)
+        turn(h, table[(k*h.rot)..((k + 1)*h.rot)], false, mut keys[to..(to + h.head)])
+        for i in to..(to + h.head) { keys[i] = ds.num.unhalf(ds.num.half(keys[i])) }
+    }
+
+    // Meeting 2: attention, one head of all tokens at a time, with the part of the query projection that is its own.
+    // All block keys participate even in a short draft. Only the requested
+    // queries need outputs in the final layer, which has no later consumer.
+    if l + 1 == h.layers { nt = requested }
+    let qx = ds.num.Many.of(qr[0..(nt*h.rank)], h.rank, nt, [t[ds.T_Q_B].kind])
+    let hw = h.heads*h.head
+    let split = crowded(d)
+    if split {
+        product(d, job + 11, t[ds.T_Q_B], qx, place.qb, hw, mut tmp)
+        meet(d, lane)
+    }
+    let q = Vec.filled<f32>(nt*h.head, 0.0)
+    let acc = Vec.filled<f32>(h.head, 0.0)
+    let s = Vec.filled<f32>(seen + h.block, 0.0)
+    let root = 1.0/std.f32.sqrt(h.head.to_f32())
+    loop {
+        // A head of all tokens, or of one if the queries are there already.
+        let unit = d.jobs[job + 4].fetch_add(1, .Relaxed)
+        if unit >= (if split { nt*h.heads } else { h.heads }) { break }
+        let a = unit % h.heads
+        let (from, to): (u64, u64) = if split { (unit/h.heads, unit/h.heads + 1) } else { (0, nt) }
+        if split { ds.num.take(d.f[(place.qb + from*hw + a*h.head)..(place.qb + from*hw + (a + 1)*h.head)], mut q[(from*h.head)..((from + 1)*h.head)]) }
+        else { ds.num.many(data, t[ds.T_Q_B], qx, a*h.head, (a + 1)*h.head, mut q, h.head, mut tmp) }
+        let sink = ds.num.wf(data, t[ds.T_SINKS].at + 4*a)
+        for k in from..to {
+            let angle = table[(k*h.rot)..((k + 1)*h.rot)]
+            turn(h, angle, false, mut q[(k*h.head)..((k + 1)*h.head)])
+            let top = sink
+            for p in 0..(seen + h.block) {
+                s[p] = dot(keys[(p*h.head)..((p + 1)*h.head)], q[(k*h.head)..((k + 1)*h.head)], h.head)*root
+                top = std.f32.max(top, s[p])
+            }
+            let sum = ds.libm.expf(sink - top)      // the sink takes weight and adds nothing
+            for p in 0..(seen + h.block) { s[p] = ds.libm.expf(s[p] - top); sum += s[p] }
+            for i in 0..h.head { acc[i] = 0.0 }
+            for p in 0..(seen + h.block) { add_scaled(keys[(p*h.head)..((p + 1)*h.head)], s[p]/sum, h.head, mut acc, 0) }
+            turn(h, angle, true, mut acc)
+            ds.num.give(acc, d.f[(place.att + k*hw + a*h.head)..(place.att + k*hw + (a + 1)*h.head)])
+        }
+    }
+    meet(d, lane)
+
+    // Meetings 3 and 4: grouped output projection.
+    let gw = hw/h.groups
+    let ow = h.groups*h.out_rank
+    let ab = Vec.filled<u16>(nt*gw, 0)
+    let af = Vec.filled<f32>(gw, 0.0)
+    let chunk: u64 = 32
+    let y = Vec.filled<f32>(nt*chunk, 0.0)
+    let group = h.groups
+    let gx = ds.num.Many.new([], 0, 0)
+    loop {
+        let lo = d.jobs[job + 5].fetch_add(chunk, .Relaxed)
+        if lo >= ow { break }
+        let r = lo
+        while r < std.num.min(ow, lo + chunk) {
+            let g = r/h.out_rank
+            if g != group {
+                for k in 0..nt {
+                    ds.num.take(d.f[(place.att + k*hw + g*gw)..(place.att + k*hw + (g + 1)*gw)], mut af)
+                    ds.num.round_bf(af, mut ab[(k*gw)..((k + 1)*gw)])
+                }
+                gx = ds.num.Many.of(ab, gw, nt, [t[ds.T_OUT_A].kind])
+                group = g
+            }
+            let hi = std.num.min(std.num.min(ow, lo + chunk), (g + 1)*h.out_rank)
+            ds.num.many(data, t[ds.T_OUT_A], gx, r, hi, mut y, chunk, mut tmp)
+            for k in 0..nt { ds.num.give(y[(k*chunk)..(k*chunk + hi - r)], d.f[(place.outa + k*ow + r)..(place.outa + k*ow + hi)]) }
+            r = hi
+        }
+    }
+    meet(d, lane)
+    let of = Vec.filled<f32>(nt*ow, 0.0)
+    let ob = Vec.filled<u16>(nt*ow, 0)
+    ds.num.take(d.f[place.outa..(place.outa + nt*ow)], mut of)
+    ds.num.round_bf(of, mut ob)
+    product(d, job + 6, t[ds.T_OUT_B], ds.num.Many.of(ob, ow, nt, [t[ds.T_OUT_B].kind]), place.outb, n, mut tmp)
+    meet(d, lane)
+
+    // Meeting 5: router, products behind the expert mixes, and the expert input rounded to FP8.
+    for k in 0..nt {
+        ds.num.take(d.f[(place.outb + k*n)..(place.outb + (k + 1)*n)], mut cur)
+        let mix = mix_a[(k*ds.MIX)..((k + 1)*ds.MIX)]
+        expand(cur, n, mix, mut x[(k*wide)..((k + 1)*wide)])
+        scales[k] = rms_scale(x[(k*wide)..((k + 1)*wide)], wide, h.eps)
+        collapse(x[(k*wide)..((k + 1)*wide)], n, mix, mut cur, 0)
+        norm(cur, n, h.eps, data, t[ds.T_FFN_NORM].at, mut xn, 0)
+        ds.num.round_bf(xn[0..n], mut xb[(k*n)..((k + 1)*n)])
+    }
+    let rw = h.experts + ds.MIX
+    let shared = [t[ds.T_SH_GATE], t[ds.T_SH_DOWN], t[ds.T_SH_UP]]
+    if experts.draft_rounds(d.kind, shared) { experts.draft_input(xb, n, nt, lane, d.lanes, d.blocks) }
+    mix_products(d, job + 7, t[ds.T_HC_FFN_FN].at, x, scales, nt, place.route + h.experts, rw)
+    let plain = Vec.filled<f32>(nt*n, 0.0)
+    ds.num.widen_bf(xb[0..(nt*n)], mut plain)
+    loop {
+        let some: u64 = if crowded(d) { 1 } else { 4 }
+        let lo = d.jobs[job + 8].fetch_add(some, .Relaxed)
+        if lo >= h.experts { break }
+        for r in lo..std.num.min(h.experts, lo + some) {
+            for k in 0..nt { put(d.f, place.route + k*rw + r, ds.num.dot_f32(data, t[ds.T_GATE_INP].at + 4*r*n, plain[(k*n)..((k + 1)*n)], n)) }
+        }
+    }
+    meet(d, lane)
+    let ids = Vec.filled<u64>(nt*h.top, 0)
+    let weights = Vec.filled<f32>(nt*h.top, 0.0)
+    let mix_f = Vec.filled<f32>(nt*ds.MIX, 0.0)
+    for k in 0..nt {
+        for i in 0..ds.MIX { raw[i] = get(d.f, place.route + k*rw + h.experts + i) }
+        mix_of(h, data, raw, t[ds.T_HC_FFN_BASE].at, t[ds.T_HC_FFN_SCALE].at, mut mix_f[(k*ds.MIX)..((k + 1)*ds.MIX)])
+        let logits = [get(d.f, place.route + k*rw + e) for e in 0..h.experts]
+        route(h, data, t[ds.T_PROBS_B].at, logits, mut ids[(k*h.top)..((k + 1)*h.top)], mut weights[(k*h.top)..((k + 1)*h.top)])
+    }
+
+    if lane == 0 {
+        let distinct: u64 = 0
+        for i in 0..ids.len() {
+            let new = true
+            for j in 0..i { new = new && ids[j] != ids[i] }
+            if new { distinct += 1 }
+        }
+        count(d, AN_EXPERT, distinct)
+    }
+
+    // Meetings 6 and 7: experts.
+    experts.draft_forward(d.packs[l], d.kind, data, shared, xb[0..(nt*n)], ids, weights, n, h.ff, h.top, h.clamp, nt,
+                          d.tree, d.team, lane, d.jobs[(job + 9)..(job + 10)], d.jobs[(job + 10)..(job + 11)], d.blocks, d.hid, d.f[place.moe..(place.moe + nt*n)], mut tmp)
+    meet(d, lane)
+    for k in 0..nt {
+        ds.num.take(d.f[(place.moe + k*n)..(place.moe + (k + 1)*n)], mut cur)
+        let mix = mix_f[(k*ds.MIX)..((k + 1)*ds.MIX)]
+        expand(cur, n, mix, mut x[(k*wide)..((k + 1)*wide)])
+        for i in 0..ds.HC { pre[k*ds.HC + i] = mix[i] }
+    }
+}
+
+// ---- copies of a chat's states, for serve.blood ----
+
+/// The observed states of one chat. Keys are not in it, as they are made from the states again. Of DSpine2 too.
+pub struct Held { full: bool, state: Vec<u16>, win: Vec<u16>, index: Vec<u32>, low: u64, seen: u64, base: u64 }
+
+pub fn Held.new() -> Held { Held { full: false, state: [], win: [], index: [], low: 0, seen: 0, base: 0 } }
+
+/// Of the chat everything is about now; for the thread that observes.
+pub fn Draft.save(d: Draft, mut h: Held) {
+    let c = d.chat.load(.Relaxed)
+    let n = d.state.len()/d.seen.len()
+    if h.state.len() != n { h.state = Vec.filled<u16>(n, 0) }
+    ds.num.take_half(d.state[(c*n)..((c + 1)*n)], mut h.state)
+    h.low = d.low[c].load(.Relaxed)
+    h.seen = d.seen[c].load(.Relaxed)
+    h.full = true
+}
+
+pub fn Draft.restore(d: Draft, h: Held) {
+    let c = d.chat.load(.Relaxed)
+    let n = d.state.len()/d.seen.len()
+    assert h.full && h.state.len() == n
+    for i in 0..n { d.state[c*n + i].store(h.state[i], .Relaxed) }
+    d.low[c].store(h.low, .Relaxed)
+    d.seen[c].store(h.seen, .Relaxed)
+    d.from[c].store(h.low, .Relaxed)
+    d.upto[c].store(h.low, .Relaxed)
+}
+
+// Products of one matrix with several tokens at once. Here and not in num.blood because only the
+// drafter has them: the main model's lanes work on one token at a time.
+namespace ds.num;
+
+/// BF16 activations of nt tokens, n each, also in the order the kernels want them.
+pub struct Many {
+    n: u64
+    nt: u64
+    x: Vec<u16>
+    f: Vec<f32>     // portable: each 16 values as the 8 even ones, then the 8 odd ones; the rest of a row in order
+    b: Vec<u8>      // ZEN: the bytes of x
+    q: Vec<u8>      // for F4: signed bytes, and for each 32 of them their step and what the bias of the weights adds
+    unit: Vec<f32>
+    sum: Vec<i32>
+}
+
+/// Room many needs, kept between calls.
+pub struct Tmp { shifted: Vec<u8>, row: Vec<f32> }
+
+pub fn Tmp.new() -> Tmp { Tmp { shifted: [], row: [] } }
+
+pub fn Many.new(x: [u16], n: u64, nt: u64) -> Many { Many.of(x, n, nt, [ds.BF16]) }
+
+/// For matrices of these kinds only.
+pub fn Many.of(x: [u16], n: u64, nt: u64, kinds: [u32]) -> Many {
+    assert x.len() == n*nt
+    let f: Vec<f32> = []
+    let b: Vec<u8> = []
+    let q: Vec<u8> = []
+    let unit: Vec<f32> = []
+    let sum: Vec<i32> = []
+    let four = false
+    let other = false
+    for k in kinds { if k == F4 { four = true } else { other = true } }
+    if four {
+        q = Vec.filled<u8>(n*nt, 0)
+        unit = Vec.filled<f32>(n*nt/32, 0.0)
+        sum = Vec.filled<i32>(n*nt/32, 0)
+        let wide = Vec.filled<f32>(n*nt, 0.0)
+        widen_bf(x, mut wide)
+        experts.quantize_input(wide, mut q, mut unit, mut sum)
+    }
+    if !other {} else if ZEN {
+        b = Vec.filled<u8>(2*n*nt, 0)
+        for i in 0..(n*nt) { std.bytes.store_u16_le_slice(mut b, 2*i, x[i]) }
+    } else {
+        f = Vec.filled<f32>(n*nt, 0.0)
+        for t in 0..nt {
+            for i in 0..n {
+                let to = if i < (n & ~15) { (i & ~15) + (i & 1)*8 + (i & 15)/2 } else { i }
+                f[t*n + to] = unbf(x[t*n + i])
+            }
+        }
+    }
+    Many { n, nt, x: x.to_vec(), f, b, q, unit, sum }
+}
+
+/// y[t*stride + r - lo] = row r of the matrix times token t, for rows lo..hi. BF16, F32, PACKED8 or F4.
+pub fn many(d: [u8], t: ds.Tensor, x: Many, lo: u64, hi: u64, mut y: [f32], stride: u64, mut tmp: Tmp) {
+    let n = x.n
+    assert t.cols == n && hi <= t.rows && lo <= hi && hi - lo <= stride && x.nt*stride <= y.len()
+    if t.kind == ds.moe.PACKED8 { many8(d, t, x, lo, hi, mut y, stride, mut tmp); return }
+    if t.kind == F4 { many4(d, t, x, lo, hi, mut y, stride); return }
+    if t.kind == ds.F32 {
+        let row = Vec.filled<f32>(n, 0.0)
+        for k in 0..x.nt {
+            for i in 0..n { row[i] = unbf(x.x[k*n + i]) }
+            for r in lo..hi { y[k*stride + r - lo] = dot_f32(d, t.at + 4*r*n, row, n) }
+        }
+        return
+    }
+    assert t.kind == ds.BF16
+    if ZEN { many_bf(d, t.at, x, lo, hi, mut y, stride) } else { many_plain(d, t.at, x, lo, hi, mut y, stride) }
+}
+
+priv fn many_plain(d: [u8], at: u64, x: Many, lo: u64, hi: u64, mut y: [f32], stride: u64) {
+    let n = x.n
+    let np = n & ~15
+    let odd = splat(0xffff0000)
+    let zero = std.simd.f32x8.splat(0.0)
+    for r in lo..hi {
+        let w = at + 2*r*n
+        // Two tokens a pass: that many sums stay in registers everywhere. The row is in the cache after the first pass.
+        let k: u64 = 0
+        while k < x.nt {
+            let two = k + 1 < x.nt
+            let p = k*n
+            let q = if two { p + n } else { p }
+            let a = zero
+            let b = zero
+            let c = zero
+            let e = zero
+            let i: u64 = 0
+            while i < np {
+                let raw = std.simd.u32x8.load(d, w + 2*i)
+                let v0 = floats(raw << splat(16))
+                let v1 = floats(raw & odd)
+                a = v0.fma(std.simd.f32x8.load_slice(x.f, p + i), a)
+                b = v1.fma(std.simd.f32x8.load_slice(x.f, p + i + 8), b)
+                c = v0.fma(std.simd.f32x8.load_slice(x.f, q + i), c)
+                e = v1.fma(std.simd.f32x8.load_slice(x.f, q + i + 8), e)
+                i += 16
+            }
+            let s0 = std.simd.f32x8.reduce_add(a + b)
+            let s1 = std.simd.f32x8.reduce_add(c + e)
+            for j in np..n { s0 += wbf(d, w + 2*j)*x.f[p + j]; s1 += wbf(d, w + 2*j)*x.f[q + j] }
+            y[k*stride + r - lo] = s0
+            if two { y[(k + 1)*stride + r - lo] = s1 }
+            k += 2
+        }
+    }
+}
+
+// Two rows share each activation load. Keep even and odd vectors separate
+// to preserve the reduction order of many_bf, including for short drafts.
+@target_feature(x86: "avx512_bf16")
+@overflow(wrap)
+priv fn paired(d: [u8], at: u64, x: Many, lo: u64, hi: u64, mut y: [f32], stride: u64) {
+    let n = x.n
+    let zero = std.simd.f32x16.splat(0.0)
+    assert at <= d.len() && n <= 16384 && hi <= (d.len() - at)/(2*n) && 2*x.nt*n <= x.b.len()
+    let r = lo
+    while r < hi {
+        let w = at + 2*r*n
+        let a0 = zero; let b0 = zero; let c0 = zero; let e0 = zero
+        let a1 = zero; let b1 = zero; let c1 = zero; let e1 = zero
+        let a2 = zero; let b2 = zero; let c2 = zero; let e2 = zero
+        let a3 = zero; let b3 = zero; let c3 = zero; let e3 = zero
+        let a4 = zero; let b4 = zero; let c4 = zero; let e4 = zero
+        let i: u64 = 0
+        while i < 2*n {
+            let w0 = std.simd.u8x64.load(d, w + i)
+            let v0 = std.simd.u8x64.load(d, w + 2*n + i)
+            let x00 = std.simd.u8x64.load(x.b, i)
+            a0 = std.simd.f32x16.bfdot(a0, w0, x00)
+            c0 = std.simd.f32x16.bfdot(c0, v0, x00)
+            let x10 = std.simd.u8x64.load(x.b, 2*n + i)
+            a1 = std.simd.f32x16.bfdot(a1, w0, x10)
+            c1 = std.simd.f32x16.bfdot(c1, v0, x10)
+            let x20 = std.simd.u8x64.load(x.b, 4*n + i)
+            a2 = std.simd.f32x16.bfdot(a2, w0, x20)
+            c2 = std.simd.f32x16.bfdot(c2, v0, x20)
+            if x.nt > 3 {
+                let x30 = std.simd.u8x64.load(x.b, 6*n + i)
+                a3 = std.simd.f32x16.bfdot(a3, w0, x30)
+                c3 = std.simd.f32x16.bfdot(c3, v0, x30)
+            }
+            if x.nt > 4 {
+                let x40 = std.simd.u8x64.load(x.b, 8*n + i)
+                a4 = std.simd.f32x16.bfdot(a4, w0, x40)
+                c4 = std.simd.f32x16.bfdot(c4, v0, x40)
+            }
+            let w1 = std.simd.u8x64.load(d, w + i + 64)
+            let v1 = std.simd.u8x64.load(d, w + 2*n + i + 64)
+            let x01 = std.simd.u8x64.load(x.b, i + 64)
+            b0 = std.simd.f32x16.bfdot(b0, w1, x01)
+            e0 = std.simd.f32x16.bfdot(e0, v1, x01)
+            let x11 = std.simd.u8x64.load(x.b, 2*n + i + 64)
+            b1 = std.simd.f32x16.bfdot(b1, w1, x11)
+            e1 = std.simd.f32x16.bfdot(e1, v1, x11)
+            let x21 = std.simd.u8x64.load(x.b, 4*n + i + 64)
+            b2 = std.simd.f32x16.bfdot(b2, w1, x21)
+            e2 = std.simd.f32x16.bfdot(e2, v1, x21)
+            if x.nt > 3 {
+                let x31 = std.simd.u8x64.load(x.b, 6*n + i + 64)
+                b3 = std.simd.f32x16.bfdot(b3, w1, x31)
+                e3 = std.simd.f32x16.bfdot(e3, v1, x31)
+            }
+            if x.nt > 4 {
+                let x41 = std.simd.u8x64.load(x.b, 8*n + i + 64)
+                b4 = std.simd.f32x16.bfdot(b4, w1, x41)
+                e4 = std.simd.f32x16.bfdot(e4, v1, x41)
+            }
+            i += 128
+        }
+        y[r - lo] = finish(a0, b0); y[r - lo + 1] = finish(c0, e0)
+        y[stride + r - lo] = finish(a1, b1); y[stride + r - lo + 1] = finish(c1, e1)
+        y[2*stride + r - lo] = finish(a2, b2); y[2*stride + r - lo + 1] = finish(c2, e2)
+        if x.nt > 3 { y[3*stride + r - lo] = finish(a3, b3); y[3*stride + r - lo + 1] = finish(c3, e3) }
+        if x.nt > 4 { y[4*stride + r - lo] = finish(a4, b4); y[4*stride + r - lo + 1] = finish(c4, e4) }
+        r += 2
+    }
+}
+
+@target_feature(x86: "avx512_bf16")
+priv fn many_bf(d: [u8], at: u64, x: Many, lo: u64, hi: u64, mut y: [f32], stride: u64) {
+    let n = x.n
+    let np = n & ~63
+    if np == n && n > 0 && n <= 16384 && x.nt >= 3 && x.nt <= 5 && (hi - lo) % 2 == 0 {
+        paired(d, at, x, lo, hi, mut y, stride)
+        return
+    }
+    let zero = std.simd.f32x16.splat(0.0)
+    for r in lo..hi {
+        let w = at + 2*r*n
+        let k: u64 = 0
+        while k < x.nt {
+            let p = 2*k*n
+            // Five tokens a pass is what a block has; fewer go one by one.
+            if k + 5 <= x.nt {
+                let a = [zero; 5]
+                let b = [zero; 5]
+                let i: u64 = 0
+                while i < np {
+                    let w0 = std.simd.u8x64.load(d, w + 2*i)
+                    let w1 = std.simd.u8x64.load(d, w + 2*i + 64)
+                    for j in 0..5 {
+                        a[j] = std.simd.f32x16.bfdot(a[j], w0, std.simd.u8x64.load(x.b, p + 2*(j*n + i)))
+                        b[j] = std.simd.f32x16.bfdot(b[j], w1, std.simd.u8x64.load(x.b, p + 2*(j*n + i) + 64))
+                    }
+                    i += 64
+                }
+                for j in 0..5 { y[(k + j)*stride + r - lo] = finish(a[j], b[j]) }
+                k += 5
+            } else {
+                let a = zero
+                let b = zero
+                let i: u64 = 0
+                while i < np {
+                    a = std.simd.f32x16.bfdot(a, std.simd.u8x64.load(d, w + 2*i), std.simd.u8x64.load(x.b, p + 2*i))
+                    b = std.simd.f32x16.bfdot(b, std.simd.u8x64.load(d, w + 2*i + 64), std.simd.u8x64.load(x.b, p + 2*i + 64))
+                    i += 64
+                }
+                y[k*stride + r - lo] = finish(a, b)
+                k += 1
+            }
+        }
+        if np < n {
+            for t in 0..x.nt { for j in np..n { y[t*stride + r - lo] += wbf(d, w + 2*j)*unbf(x.x[t*n + j]) } }
+        }
+    }
+}
+
+// As rows in num.blood, with the tokens inside each tile of 8 rows.
+priv fn many8(d: [u8], t: ds.Tensor, x: Many, lo: u64, hi: u64, mut y: [f32], stride: u64, mut tmp: Tmp) {
+    assert ZEN && x.n % 64 == 0
+    let n = x.n
+    if tmp.shifted.len() < 2*n*x.nt { tmp.shifted = Vec.filled<u8>(2*n*x.nt, 0) }
+    if tmp.row.len() < n { tmp.row = Vec.filled<f32>(n, 0.0) }
+    let scales = t.at + t.len/1025*1024
+    let tile = [0.0f32; 8]
+    let fits = Vec.filled<bool>(x.nt, false)
+    let r = lo
+    while r < hi {
+        let stop = std.num.min(hi, (r/32 + 1)*32)
+        let sc = scales + (r/32)*(n/32)
+        for k in 0..x.nt {
+            fits[k] = stop - r >= 8 && prepare_input(x.b, 2*k*n, d, sc, n, mut tmp.shifted[(2*k*n)..(2*(k + 1)*n)])
+        }
+        let from = r
+        while stop - r >= 8 {
+            for k in 0..x.nt {
+                if !fits[k] { continue }
+                tile8(d, t.at + r*n, n, tmp.shifted[(2*k*n)..(2*(k + 1)*n)], mut tile, 0)
+                for j in 0..8 { y[k*stride + r + j - lo] = tile[j] }
+            }
+            r += 8
+        }
+        for k in 0..x.nt {
+            let start = if fits[k] { r } else { from }
+            if start == stop { continue }
+            pack(x.b, 2*k*n, n, mut tmp.row)
+            for i in start..stop { y[k*stride + i - lo] = dot(d, t.at + i*n, sc, tmp.row, n) }
+        }
+        r = stop
+    }
+}
+
+/// In strips of 16 rows. The drafter asks for whole ones but where an output group ends within one.
+priv fn many4(d: [u8], t: ds.Tensor, x: Many, lo: u64, hi: u64, mut y: [f32], stride: u64) {
+    let n = x.n
+    assert x.q.len() == n*x.nt
+    if lo == hi || x.nt == 0 { return }
+    let from = lo/16*16
+    let to = (hi + 15)/16*16
+    if from == lo && to == hi {
+        for k in 0..x.nt { for i in (k*stride)..(k*stride + hi - lo) { y[i] = 0.0 } }
+        experts.apply_bits4(d, t.at, n, lo, hi - lo, x.nt, x.q, x.unit, x.sum, mut y, stride)
+        return
+    }
+    let some = Vec.filled<f32>(x.nt*(to - from), 0.0)
+    experts.apply_bits4(d, t.at, n, from, to - from, x.nt, x.q, x.unit, x.sum, mut some, to - from)
+    for k in 0..x.nt { for r in lo..hi { y[k*stride + r - lo] = some[k*(to - from) + r - from] } }
+}
+
+// The expert half of a drafter layer: any number of experts per token, and several tokens of which
+// some share experts. Each expert's weights are read once for all the tokens that use it.
+namespace experts;
+
+/// The lanes of a drafter meet, by the tree if they are pinned.
+pub fn gather(tree: Tree, team: std.sync.Barrier, lane: u64) { if tree.spin { tree.join(lane) } else { let _ = team.wait() } }
+
+pub fn draft_blocks(count: u64) -> Vec<Block> { scratch(count, 0, 0) }
+
+/// This lane's part of the inputs x [token][h], rounded to FP8, into the first nt*h/32 blocks.
+pub fn draft_input(x: [u16], h: u64, nt: u64, lane: u64, lanes: u64, blocks: [Block]) {
+    let nb = h/32
+    let lo = nb*lane/lanes
+    let hi = nb*(lane + 1)/lanes
+    let n = 32*(hi - lo)
+    let q = Vec.filled<i32>(n, 0)
+    let sc = Vec.filled<f32>(hi - lo, 0.0)
+    let d = Vec.filled<i32>(PANEL*(hi - lo), 0)
+    for t in 0..nt {
+        publish(x[(t*h + 32*lo)..(t*h + 32*hi)], blocks[(t*nb + lo)..(t*nb + hi)], mut q, mut sc, mut d)
+    }
+}
+
+// layer.sh replaces the condition in its builds for hosts without AVX-512.
+priv fn wide_path() -> bool {
+    let wide = wide_available()
+    wide
+}
+
+/// The FP8 values behind units q and scales sc, as BF16, which holds them exactly.
+priv fn rounded_values(q: [i32], sc: [f32], n: u64, mut out: [u16], at: u64) {
+    for i in 0..n { out[at + i] = bf(q[i].to_f32()*(sc[i/32]/512.0)) }
+}
+
+/// Whether the shared expert is in 4 bits, all of it. Then its activations are not rounded to FP8.
+priv fn shared4(shared: [ds.Tensor; 3]) -> bool { shared[0].kind == ds.num.F4 && shared[1].kind == ds.num.F4 && shared[2].kind == ds.num.F4 }
+
+/// Whether draft_forward reads the inputs rounded to FP8.
+pub fn draft_rounds(kind: u64, shared: [ds.Tensor; 3]) -> bool { kind == FILE4 || !shared4(shared) }
+
+/// kind: of the routed experts in pack, FILE4 for the exact kernels, else one of experts_fast.blood, for which
+/// activations are signed bytes, as there. x [token][h]: the inputs as they are.
+/// ids and weights [token][top]. out [token][h] gets the weighted experts plus the shared one.
+/// The caller has met the other lanes after draft_input, if draft_rounds asks for it, and meets them again before it reads out.
+pub fn draft_forward(pack: [u8], kind: u64, data: [u8], shared: [ds.Tensor; 3], x: [u16], ids: [u64], weights: [f32], h: u64, m: u64, top: u64, clamp: f32,
+                     nt: u64, tree: Tree, team: std.sync.Barrier, lane: u64, first: [Atomic<u64>], second: [Atomic<u64>], blocks: [Block], hid: [Atomic<u16>],
+                     out: [Atomic<u32>], mut tmp: ds.num.Tmp) {
+    let wide = wide_path()
+    let nb = h/32
+    let mb = m/32
+    let sz = fast_size(kind, m, h)      // of any of the three matrices
+    let fast = kind != FILE4
+    let four = shared4(shared)
+    // The experts in use by ID, so that the order of the sums does not depend on the tokens.
+    let used: Vec<u64> = []
+    let prev: u64 = 0
+    loop {
+        let next = std.u64.MAX
+        for id in ids { if id >= prev && id < next { next = id } }
+        if next == std.u64.MAX { break }
+        used.push(next)
+        prev = next + 1
+    }
+    let users: Vec<Vec<u64>> = []       // [expert in use] places in ids
+    for e in used {
+        let list: Vec<u64> = []
+        for j in 0..ids.len() { if ids[j] == e { list.push(j) } }
+        users.push(list)
+    }
+
+    let q = Vec.filled<i32>(nt*h, 0)
+    let sc = Vec.filled<f32>(nt*nb, 0.0)
+    let dg = Vec.filled<i32>(nt*nb*PANEL, 0)
+    // multiply wants these for the shared expert of the main model only.
+    let none: Vec<f64> = []
+    let base: Vec<u64> = []
+    let row = Vec.filled<i32>(std.num.max(h, m), 0)
+    let xs = Vec.filled<u16>(if four { 0u64 } else { nt*h }, 0)
+    if draft_rounds(kind, shared) { for t in 0..nt {
+        read_blocks(blocks[(t*nb)..((t + 1)*nb)], mut sc[(t*nb)..((t + 1)*nb)], mut dg[(t*nb*PANEL)..((t + 1)*nb*PANEL)])
+        whole(dg[(t*nb*PANEL)..((t + 1)*nb*PANEL)], h, mut q[(t*h)..((t + 1)*h)])
+        if !four { rounded_values(q[(t*h)..((t + 1)*h)], sc[(t*nb)..((t + 1)*nb)], h, mut xs, t*h) }
+    } }
+    let many = ds.num.Many.of(if four { x } else { xs[..] }, h, nt, [shared[0].kind, shared[2].kind])
+    // For the fast kernels, with the tokens of an expert side by side.
+    let from: Vec<u64> = [0]                    // [expert in use] its first place, by expert
+    for list in users { from.push(from[from.len() - 1] + list.len()) }
+    let xq = Vec.filled<u8>(if fast { nt*h } else { 0u64 }, 0)
+    let xu = Vec.filled<f32>(xq.len()/32, 0.0)
+    let xg = Vec.filled<i32>(xq.len()/32, 0)
+    let uq = Vec.filled<u8>(xq.len(), 0)
+    let uu = Vec.filled<f32>(xu.len(), 0.0)
+    let ug = Vec.filled<i32>(xu.len(), 0)
+    let ready = used.len()                      // the expert whose tokens are in these three
+    if fast {
+        let wide_x = Vec.filled<f32>(nt*h, 0.0)
+        ds.num.widen_bf(x, mut wide_x)
+        bytes_of(wide_x, mut xq, mut xu, mut xg)
+    }
+    let mf = [0.0f32; 32]
+    let bq = [0u8; 32]
+    let bu = [0.0f32; 1]
+    let bs = [0i32; 1]
+
+    // Gate and up, 96 rows of one expert a job, the shared expert first.
+    let tile: u64 = 96
+    let tiles = (m + tile - 1)/tile
+    let y = Vec.filled<f32>(std.num.max(nt, 1)*tile, 0.0)
+    let up = Vec.filled<f32>(std.num.max(nt, 1)*tile, 0.0)
+    let mid = Vec.filled<u16>(tile, 0)
+    let mq = Vec.filled<i32>(tile, 0)
+    let ms = Vec.filled<f32>(tile/32, 0.0)
+    let md = Vec.filled<i32>(tile/32*PANEL, 0)
+    loop {
+        let job = first[0].fetch_add(1, .Relaxed)
+        if job >= tiles*(used.len() + 1) { break }
+        let a = job % tiles * tile
+        let b = std.num.min(m, a + tile)
+        let n = b - a
+        let routed_job = job >= tiles
+        let e = if routed_job { job/tiles - 1 } else { 0 }
+        let count = if routed_job { users[e].len() } else { nt }
+        if routed_job && fast {
+            if ready != e {
+                for u in 0..count {
+                    let t = users[e][u]/top
+                    for i in 0..h { uq[u*h + i] = xq[t*h + i] }
+                    for i in 0..nb { uu[u*nb + i] = xu[t*nb + i]; ug[u*nb + i] = xg[t*nb + i] }
+                }
+                ready = e
+            }
+            for i in 0..(count*tile) { y[i] = 0.0; up[i] = 0.0 }
+            let at = used[e]*3*sz
+            apply(pack, at, kind, m, h, a, n, count, uq[0..(count*h)], uu[0..(count*nb)], ug[0..(count*nb)], mut y, tile)
+            apply(pack, at + 2*sz, kind, m, h, a, n, count, uq[0..(count*h)], uu[0..(count*nb)], ug[0..(count*nb)], mut up, tile)
+            for u in 0..count {
+                for k in 0..(n/32) {
+                    let r = u*tile + 32*k
+                    activate(y[r..(r + 32)], up[r..(r + 32)], weights[users[e][u]], mut mf)
+                    bytes_of(mf, mut bq, mut bu, mut bs)
+                    let to = nt*nb + (from[e] + u)*mb + a/32 + k
+                    for i in 0..8 { blocks[to].aux[i].store(std.bytes.load_u32_le(bq, 4*i).to_i32(), .Relaxed) }
+                    blocks[to].aux[8].store(bu[0].to_bits().to_i32(), .Relaxed)
+                    blocks[to].aux[9].store(bs[0], .Relaxed)
+                }
+            }
+            continue
+        }
+        if routed_job {
+            let who = [j/top for j in users[e]]
+            multiply(pack, base, used[e]*3*sz, 0, h, m, false, a, n, who, dg, sc, who, q, mut none, mut row, mut y, tile, wide)
+            multiply(pack, base, used[e]*3*sz, 2, h, m, false, a, n, who, dg, sc, who, q, mut none, mut row, mut up, tile, wide)
+        } else {
+            ds.num.many(data, shared[0], many, a, b, mut y, tile, mut tmp)
+            ds.num.many(data, shared[2], many, a, b, mut up, tile, mut tmp)
+        }
+        for u in 0..count {
+            let weight = if routed_job { weights[users[e][u]] } else { 1.0f32 }
+            for i in 0..n {
+                let g = widen(bf(y[u*tile + i]))
+                let v = widen(bf(up[u*tile + i]))
+                let c = if v > clamp { clamp } else if v < -clamp { -clamp } else { v }
+                mid[i] = bf(silu(if g > clamp { clamp } else { g })*c*weight)
+            }
+            if routed_job {
+                let to = nt*nb + users[e][u]*mb
+                publish(mid[0..n], blocks[(to + a/32)..(to + b/32)], mut mq, mut ms, mut md)
+            } else {
+                if !four {
+                    quant(mid[0..n], mut mq, mut ms)
+                    rounded_values(mq, ms, n, mut mid, 0)
+                }
+                for i in 0..n { hid[u*m + a + i].store(mid[i], .Relaxed) }
+            }
+        }
+    }
+    gather(tree, team, lane)
+
+    // Down, 160 output rows a job, or 32 for many lanes, all experts.
+    let places = ids.len()
+    let hs = Vec.filled<f32>(places*mb, 0.0)
+    let hd = Vec.filled<i32>(places*mb*PANEL, 0)
+    let yq = Vec.filled<u8>(if fast { places*m } else { 0u64 }, 0)
+    let ys = Vec.filled<i32>(yq.len()/32, 0)    // their steps are in hs
+    for j in 0..(if fast { places*mb } else { 0u64 }) {
+        let at = nt*nb + j
+        for i in 0..8 { std.bytes.store_u32_le_slice(mut yq, 32*j + 4*i, blocks[at].aux[i].load(.Relaxed).to_u32()) }
+        hs[j] = std.f32.from_bits(blocks[at].aux[8].load(.Relaxed).to_u32())
+        ys[j] = blocks[at].aux[9].load(.Relaxed)
+    }
+    for j in 0..(if fast { 0u64 } else { places }) {
+        let at = nt*nb + j*mb
+        read_blocks(blocks[at..(at + mb)], mut hs[(j*mb)..((j + 1)*mb)], mut hd[(j*mb*PANEL)..((j + 1)*mb*PANEL)])
+    }
+    let hx = Vec.filled<u16>(nt*m, 0)
+    ds.num.take_half(hid[0..(nt*m)], mut hx)
+    let sx = ds.num.Many.of(hx, m, nt, [shared[1].kind])
+    let chunk: u64 = if team.parties() > 16 { 32 } else { 160 }
+    let part = Vec.filled<f32>(nt*chunk, 0.0)
+    let sum = Vec.filled<f32>(nt*chunk, 0.0)
+    loop {
+        let lo = second[0].fetch_add(1, .Relaxed)*chunk
+        if lo >= h { break }
+        let hi = std.num.min(h, lo + chunk)
+        for i in 0..sum.len() { sum[i] = 0.0 }
+        for e in 0..used.len() {
+            if fast {
+                let a = from[e]
+                let b = from[e + 1]
+                for i in 0..((b - a)*chunk) { part[i] = 0.0 }
+                apply(pack, (used[e]*3 + 1)*sz, kind, h, m, lo, hi - lo, b - a, yq[(a*m)..(b*m)], hs[(a*mb)..(b*mb)], ys[(a*mb)..(b*mb)], mut part, chunk)
+                for u in 0..(b - a) {
+                    let to = users[e][u]/top*chunk
+                    for i in 0..(hi - lo) { sum[to + i] += part[u*chunk + i] }
+                }
+                continue
+            }
+            multiply(pack, base, used[e]*3*sz, 1, h, m, false, lo, hi - lo, users[e], hd, hs, users[e], q, mut none, mut row, mut part, chunk, wide)
+            for u in 0..users[e].len() {
+                let to = users[e][u]/top*chunk
+                for i in 0..(hi - lo) { sum[to + i] += widen(bf(part[u*chunk + i])) }
+            }
+        }
+        ds.num.many(data, shared[1], sx, lo, hi, mut part, chunk, mut tmp)
+        for t in 0..nt { for i in 0..(hi - lo) { out[t*h + lo + i].store((sum[t*chunk + i] + widen(bf(part[t*chunk + i]))).to_bits(), .Relaxed) } }
+    }
+}

@@ -1,0 +1,709 @@
+namespace experts;
+
+// The fast experts, an option of the loader (ds.load.experts). Not bit for bit the reference:
+// activations are whole signed bytes, 127 at the largest of every 32, and nothing is rounded
+// between the input and the sum of all experts. That is finer than the FP8 the reference rounds
+// activations to, except for values far below the largest of their 32.
+//
+// What a machine with little memory bandwidth pays for is bytes of weights. So the shared expert has
+// 4 bits (or 8), routed ones their 4 bits of the file (or 3), and an expert is read once for all
+// tokens of a call that use it, up to 64. Weights become bytes in registers and meet the
+// activations in one dot product, so one kernel serves all formats.
+//
+// A token's result does not depend on the tokens it shares a call with, nor on the lanes.
+//
+// base of a fast layer has FAST_LEN words: the 385 offsets, the kinds of the routed and the shared
+// experts, and the two limits of kept.
+
+pub const FAST_LEN: u64 = 389
+pub const MOST_ROWS: u64 = 64
+// Strips of 16 rows, codes then scales. FILE4_1B packs 16 exponents into
+// one mask per 32 columns and keeps a fixed exception table per matrix.
+pub const FILE4: u64 = 0            // codes and scales of the file, as the exact path reads them
+pub const FILE4_1B: u64 = 1         // FILE4 codes, adjacent exponents and sparse exceptions
+pub const BITS3: u64 = 3            // 192 bytes a block: two vectors with the low 2 bits, one with the high ones
+pub const BITS4: u64 = 4            // placed as in FILE4, but 8 more than the weight
+pub const BITS8: u64 = 8            // 512 bytes a block, 128 more than the weight
+priv const LEVELS3: [i32; 8] = [1, 4, 7, 12, -1, -4, -7, -12]
+// Scale bytes other than those of the file: a float's lowest 5 exponent bits and first 3 of the
+// mantissa, for 2^-31 to almost 2.
+priv const SCALE_BASE: i32 = 96
+
+/// Most tokens in one call of forward: 4 for the exact path.
+pub fn most_rows(base: [u64]) -> u64 { if base.len()==FAST_LEN { MOST_ROWS } else { 4 } }
+
+@inline(always)
+priv fn block_bytes(kind: u64) -> u64 { if kind==FILE4 || kind==FILE4_1B { 256 } else { 64*kind } }
+
+/// Bytes of a matrix.
+@inline(always)
+pub fn fast_size(kind: u64, rows: u64, cols: u64) -> u64 {
+    if kind==FILE4_1B { rows/16*(cols/32)*258 + 1 + 2*(rows/16+1) + 4*EXCEPTIONS }
+    else { rows/16*(cols/32)*(block_bytes(kind)+16) }
+}
+
+priv const EXCEPTIONS: u64 = 4096
+pub const COMPACT_COLS: u64 = 5120
+
+/// From raw MXFP4. The tail indexes exceptions by strip, in block order.
+/// Check capacity before writing anything so a failed pack is unambiguous.
+pub fn pack_compact(d: [u8], rows: u64, cols: u64, mut out: [u8]) -> bool {
+    let nb = cols/32
+    let strips = rows/16
+    assert rows%16==0 && cols%32==0 && cols<=COMPACT_COLS
+    assert d.len()==17*rows*nb && out.len()==fast_size(FILE4_1B,rows,cols)
+    let freq = [0u64;256]
+    for i in 0..(rows*nb) { freq[d[17*i].to_u64()] += 1 }
+    let lo: u64 = 0
+    for i in 1..255 { if freq[i]+freq[i+1]>freq[lo]+freq[lo+1] { lo = i } }
+    if rows*nb-freq[lo]-freq[lo+1]>EXCEPTIONS { return false }
+    let tail = strips*258*nb
+    out[tail] = lo.to_u8()
+    let entries = tail+1+2*(strips+1)
+    let used: u64 = 0
+    for j in 0..strips {
+        let at = j*258*nb
+        out[tail+1+2*j] = (used&255).to_u8()
+        out[tail+2+2*j] = (used>>8).to_u8()
+        for k in 0..nb {
+            let mask = 0u16
+            for r in 0..16 {
+                let p = ((16*j+r)*nb+k)*17
+                let scale = d[p].to_u64()
+                if scale==lo+1 { mask = mask | (1u16<<r.to_u16()) }
+                else if scale!=lo {
+                    let e = entries+4*used
+                    out[e] = (k&255).to_u8()
+                    out[e+1] = (k>>8).to_u8()
+                    out[e+2] = r.to_u8()
+                    out[e+3] = d[p]
+                    used += 1
+                }
+                for v in 0..4 {
+                    std.bytes.store_u32_le_slice(mut out,at+k*256+64*v+4*r,std.bytes.load_u32_le(d,p+1+4*v))
+                }
+            }
+            out[at+256*nb+2*k] = (mask&255).to_u8()
+            out[at+256*nb+2*k+1] = (mask>>8).to_u8()
+        }
+    }
+    out[entries-2] = (used&255).to_u8()
+    out[entries-1] = (used>>8).to_u8()
+    true
+}
+
+/// Expand once per strip, including for batches split across several SIMD calls.
+@overflow(wrap)
+priv fn expand(data: [u8], tail: u64, strips: u64, j: u64, masks: [u8], mut scales: [u8]) {
+    let lo = data[tail]
+    for k in 0..(masks.len()/2) {
+        let mask = std.bytes.load_u16_le(masks,2*k)
+        for r in 0..16 { scales[16*k+r] = lo+((mask>>r.to_u16())&1).to_u8() }
+    }
+    let start = tail+1+2*j
+    let entries = tail+1+2*(strips+1)
+    for i in std.bytes.load_u16_le(data,start).to_u64()..std.bytes.load_u16_le(data,start+2).to_u64() {
+        let e = entries+4*i
+        scales[16*std.bytes.load_u16_le(data,e).to_u64()+data[e+2].to_u64()] = data[e+3]
+    }
+}
+
+/// Bytes of weights a call reads for these choices.
+pub fn fast_bytes(base: [u64], ids: [u16], weights: [f32], h: u64, m: u64) -> u64 {
+    let used = [false;384]
+    let count: u64 = 0
+    let share = std.f32.from_bits(base[387].to_u32())
+    for i in 0..ids.len() {
+        if kept(weights[i/6*6..i/6*6+6],i%6,share,base[388]) && !used[ids[i].to_u64()] { used[ids[i].to_u64()] = true; count += 1 }
+    }
+    count*(2*fast_size(base[385],m,h)+fast_size(base[385],h,m)) + 2*fast_size(base[386],m,h)+fast_size(base[386],h,m)
+}
+
+// ---- weights ----
+
+@inline(always)
+priv fn scale_of(b: u8) -> f32 { std.f32.from_bits(((b.to_u32()<<20)+(96u32<<23))) }
+
+/// The scale byte nearest to s, or the next one above.
+priv fn scale_byte(s: f32, above: bool) -> u8 {
+    let bits = s.to_bits()+(if above { 0xfffffu32 } else { 0x80000u32 })
+    if bits<(96u32<<23) { return 0 }
+    std.num.min((bits>>20)-(96u32<<3),255u32).to_u8()
+}
+
+/// 16 rows of BF16 weights into one strip of BITS4 or BITS8. False if a weight is not finite.
+@overflow(wrap)
+pub fn fast_pack(d: [u8], kind: u64, n: u64, mut out: [u8]) -> bool {
+    let blocks = n/32
+    assert (kind==BITS4 || kind==BITS8) && d.len()==32*n && out.len()==fast_size(kind,16,n)
+    let x = [0.0f32;32]
+    let low = if kind==BITS4 { -8.0f32 } else { -128.0f32 }
+    let high = if kind==BITS4 { 7.0f32 } else { 127.0f32 }
+    for r in 0..16 {
+        for k in 0..blocks {
+            let top = 0.0f32
+            for j in 0..32 {
+                let b = std.bytes.load_u16_le(d,2*(r*n+32*k+j))
+                if (b&0x7f80)==0x7f80 { return false }
+                x[j] = widen(b)
+                top = std.f32.max(top,std.f32.abs(x[j]))
+            }
+            // In 4 bits a scale that clips the largest weights often serves the block better.
+            let best = scale_byte(top/127.0,true)
+            if kind==BITS4 {
+                let first = scale_byte(top/7.5,true)
+                best = first
+                let least = std.f32.from_bits(0x7f800000)
+                for down in 0..9 {
+                    if down>first.to_u64() { break }
+                    let s = scale_of(first-down.to_u8())
+                    let miss = 0.0f32
+                    for j in 0..32 {
+                        let v = std.num.clamp(std.f32.floor(x[j]/s+0.5),low,high)
+                        miss += (x[j]-v*s)*(x[j]-v*s)
+                    }
+                    if miss<least { least = miss; best = first-down.to_u8() }
+                }
+            }
+            out[blocks*block_bytes(kind)+16*k+r] = best
+            let s = scale_of(best)
+            let q = [0i32;32]
+            for j in 0..32 { q[j] = std.num.clamp(std.f32.floor(x[j]/s+0.5),low,high).to_i32() }
+            if kind==BITS8 {
+                for j in 0..32 { out[k*512+j/4*64+4*r+j%4] = (q[j]+128).to_u8() }
+            } else {
+                for j in 0..16 { out[k*256+j/4*64+4*r+j%4] = ((q[j]+8)|((q[16+j]+8)<<4)).to_u8() }
+            }
+        }
+    }
+    true
+}
+
+/// A matrix of FILE4 into BITS3. A block of the file has 8 sizes of weights times a power of two, so
+/// how many there are of each size decides the best of the scales.
+@overflow(wrap)
+pub fn fast_pack3(w: [u8], rows: u64, n: u64, mut out: [u8]) {
+    let blocks = n/32
+    let from = 272*blocks
+    let to = 208*blocks
+    assert w.len()==rows/16*from && out.len()==rows/16*to
+    // [scale][size]: the code and what it misses. Scale j is (8+j%8)/8*2^(j/8-2) of half a file unit.
+    let sizes = [0.0f32,1.0,2.0,3.0,4.0,6.0,8.0,12.0]
+    let code = [0u8;256]
+    let miss = [0.0f32;256]
+    for j in 0..32 {
+        let s = (8+j%8).to_f32()/8.0*std.f32.from_bits(((j/8).to_u32()+125)<<23)
+        for i in 0..8 {
+            let least = std.f32.from_bits(0x7f800000)
+            for c in 0..4 {
+                let d = sizes[i]-LEVELS3[c].to_f32()*s
+                if d*d<least { least = d*d; code[8*j+i] = c.to_u8(); miss[8*j+i] = d*d }
+            }
+        }
+    }
+    for b in 0..(rows/16*blocks) {
+        let a = b/blocks*from
+        let z = b/blocks*to
+        let k = b%blocks
+        for r in 0..16 {
+            let c = [0u8;32]
+            let count = [0.0f32;8]
+            for j in 0..16 {
+                let v = w[a+k*256+j/4*64+4*r+j%4]
+                c[j] = v&15
+                c[16+j] = v>>4
+                count[(v&7).to_u64()] += 1.0
+                count[((v>>4)&7).to_u64()] += 1.0
+            }
+            let best: u64 = 0
+            let least = std.f32.from_bits(0x7f800000)
+            for j in 0..32 {
+                let sum = 0.0f32
+                for i in 0..8 { sum += count[i]*miss[8*j+i] }
+                if sum<least { least = sum; best = j }
+            }
+            // The scale of the file is 2^(e-127) and its units are halves.
+            let e = w[a+blocks*256+16*k+r].to_i32()-1+(best/8).to_i32()-2-SCALE_BASE
+            out[z+blocks*192+16*k+r] = if e<0 { 0 } else { std.num.min(e*8+(best%8).to_i32(),255).to_u8() }
+            for j in 0..32 {
+                let v = c[j]
+                let q = code[8*best+(v&7).to_u64()] | (if v>=8 { 4u8 } else { 0u8 })
+                let v4 = j/4
+                let place = z+k*192+4*r+j%4
+                out[place+v4/4*64] = out[place+v4/4*64] | ((q&3)<<(2*(v4%4)).to_u8())
+                out[place+128] = out[place+128] | ((q>>2)<<v4.to_u8())
+            }
+        }
+    }
+}
+
+// ---- activations ----
+
+/// Blocks of 32 values to signed bytes, the value of one step, and what the kernel subtracts for
+/// weights stored one bias too large, per unit of bias.
+@overflow(wrap)
+priv fn bytes_of(x: [f32], mut q: [u8], mut unit: [f32], mut sum: [i32]) {
+    for k in 0..(x.len()/32) {
+        let v = x[k*32..k*32+32]
+        let peak = 0u32
+        for j in 0..32 { peak = std.num.max(peak,v[j].to_bits()&0x7fffffff) }
+        assert peak<0x7f800000
+        let top = std.f32.from_bits(peak)
+        let up = if top<1e-30 { 0.0f32 } else { 127.0/top }
+        let total = 0i32
+        for j in 0..32 {
+            let c = ((v[j]*up+12582912.0).to_bits()&255).to_i32()
+            total += ((c+128)&255)-128
+            q[k*32+j] = c.to_u8()
+        }
+        unit[k] = top*(1.0f32/127.0)
+        sum[k] = -total
+    }
+}
+
+/// silu(min(gate,10)) * clamp(up,+-10) * weight, 32 values.
+@overflow(wrap)
+priv fn activate(g: [f32], u: [f32], weight: f32, mut out: [f32]) {
+    let gate = g[0..32]
+    let up = u[0..32]
+    assert out.len()>=32
+    for i in 0..32 {
+        let a = if gate[i]>10.0 { 10.0f32 } else { gate[i] }
+        let b = if up[i]>10.0 { 10.0f32 } else if up[i]< -10.0 { -10.0f32 } else { up[i] }
+        // exp(-a) for -a in -10..80. Below, silu is zero for all that matters here.
+        let x = if a< -80.0 { 80.0f32 } else { -a }
+        let t = x*1.4426950408889634+12582912.0
+        let k = t-12582912.0
+        let r = (x-k*0.693359375)+k*2.12194440e-4
+        let p = 1.0f32/720.0
+        p = p*r+1.0/120.0
+        p = p*r+1.0/24.0
+        p = p*r+1.0/6.0
+        p = p*r+0.5
+        p = p*r+1.0
+        p = p*r+1.0
+        let e = std.f32.from_bits(p.to_bits()+(t.to_bits()<<23))
+        out[i] = a/(1.0+e)*b*weight
+    }
+}
+
+// ---- the kernel ----
+
+// The bytes behind the codes, each weight plus a bias.
+@inline(always)
+priv fn table_of(kind: u64) -> simd<u8,64> {
+    let t = [0u8;64]
+    let file = [12u8,13,14,15,16,18,20,24,12,11,10,9,8,6,4,0]
+    for i in 0..64 { t[i] = if kind==FILE4 { file[i%16] } else { (LEVELS3[i%8]+12).to_u8() } }
+    std.simd.u8x64.from_array(t)
+}
+
+@inline(always)
+priv fn shifted(w: simd<u8,64>, down: i32) -> simd<u8,64> {
+    let bytes = [0u8;64]
+    w.store(mut bytes,0)
+    let v = std.simd.i32x16.load(bytes,0)
+    (if down>=0 { v>>ints(down) } else { v<<ints(-down) }).store(mut bytes,0)
+    std.simd.u8x64.load(bytes,0)
+}
+
+/// Columns 4*v..4*v+4 of a block in 16 rows, a byte each. Reads ahead with the first use of a line.
+@inline(always)
+priv fn weights_of(kind: u64, codes: [u8], base: u64, v: u64, table: simd<u8,64>) -> simd<u8,64> {
+    if kind==BITS8 { return std.simd.u8x64.load_ahead(codes,base+64*v) }
+    if kind==BITS3 {
+        let two = if v%4==0 { std.simd.u8x64.load_ahead(codes,base+v/4*64) } else { std.simd.u8x64.load(codes,base+v/4*64) }
+        let one = if v==0 { std.simd.u8x64.load_ahead(codes,base+128) } else { std.simd.u8x64.load(codes,base+128) }
+        let low = shifted(two,2*(v%4).to_i32()) & std.simd.u8x64.splat(3)
+        let high = shifted(one,v.to_i32()-2) & std.simd.u8x64.splat(4)
+        return std.simd.u8x64.swizzle(table,low|high)
+    }
+    let w = if v<4 { std.simd.u8x64.load_ahead(codes,base+64*v) } else { shifted(std.simd.u8x64.load(codes,base+64*(v-4)),4) }
+    let code = w & std.simd.u8x64.splat(15)
+    if kind==BITS4 { code } else { std.simd.u8x64.swizzle(table,code) }
+}
+
+/// Adds 16 rows of a matrix times tn vectors to dst[i*room..]. The vectors are one after another
+/// in q, unit and sum. kind and tn are constants of the callers, so the loops over them unroll and
+/// every token's sums stay in registers.
+@inline(always)
+@overflow(wrap)
+priv fn strip(kind: u64, tn: u64, w: [u8], scales: [u8], n: u64, q: [u8], unit: [f32], sum: [i32], mut dst: [f32], room: u64) {
+    let blocks = n/32
+    let size = block_bytes(kind)
+    assert n%32==0 && w.len()==size*blocks && scales.len()==16*blocks && q.len()==tn*n && unit.len()==tn*blocks && sum.len()==tn*blocks
+    assert dst.len()>=(tn-1)*room+16
+    let codes = w[0..size*blocks]
+    let table = table_of(kind)
+    let bias = if kind==BITS4 { 8i32 } else if kind==BITS8 { 128i32 } else { 12i32 }
+    let acc = [std.simd.f32x16.splat(0.0);8]
+    for k in 0..blocks {
+        let base = k*size
+        let a = [ints(0);8]
+        for t in 0..tn { a[t] = ints(sum[t*blocks+k]*bias) }
+        for v in 0..8 {
+            let x = weights_of(kind,codes,base,v,table)
+            for t in 0..tn { a[t] = std.simd.u8x64.usdot(a[t],x,broadcast(std.bytes.load_u32_le(q,t*n+32*k+4*v).to_i32())) }
+        }
+        let s = scales[k*16..k*16+16]
+        let wide = std.simd.i32x16.from_array([
+            s[0].to_i32(),s[1].to_i32(),s[2].to_i32(),s[3].to_i32(),
+            s[4].to_i32(),s[5].to_i32(),s[6].to_i32(),s[7].to_i32(),
+            s[8].to_i32(),s[9].to_i32(),s[10].to_i32(),s[11].to_i32(),
+            s[12].to_i32(),s[13].to_i32(),s[14].to_i32(),s[15].to_i32()])
+        let bytes = [0u8;64]
+        (if kind==FILE4 { wide<<ints(23) } else { (wide<<ints(20))+ints(SCALE_BASE<<23) }).store(mut bytes,0)
+        let f = std.simd.f32x16.load(bytes,0)
+        for t in 0..tn {
+            acc[t] = std.simd.f32x16.fma(floats(a[t])*std.simd.f32x16.splat(unit[t*blocks+k]),f,acc[t])
+        }
+    }
+    // The table holds twice the value of a code of the file.
+    let half = if kind==FILE4 { 0.5f32 } else { 1.0f32 }
+    for t in 0..tn {
+        let y = std.simd.f32x16.to_array(acc[t]*std.simd.f32x16.splat(half))
+        for i in 0..16 { dst[t*room+i] += y[i] }
+    }
+}
+
+@inline(always)
+priv fn strips(kind: u64, tn: u64, w: [u8], scales: [u8], n: u64, q: [u8], unit: [f32], sum: [i32], mut dst: [f32], room: u64) {
+    if kind==FILE4 { strip(FILE4,tn,w,scales,n,q,unit,sum,mut dst,room) }
+    else if kind==BITS3 { strip(BITS3,tn,w,scales,n,q,unit,sum,mut dst,room) }
+    else if kind==BITS4 { strip(BITS4,tn,w,scales,n,q,unit,sum,mut dst,room) }
+    else { strip(BITS8,tn,w,scales,n,q,unit,sum,mut dst,room) }
+}
+priv fn strips1(kind: u64, w: [u8], scales: [u8], n: u64, q: [u8], unit: [f32], sum: [i32], mut dst: [f32], room: u64) { strips(kind,1,w,scales,n,q,unit,sum,mut dst,room) }
+priv fn strips2(kind: u64, w: [u8], scales: [u8], n: u64, q: [u8], unit: [f32], sum: [i32], mut dst: [f32], room: u64) { strips(kind,2,w,scales,n,q,unit,sum,mut dst,room) }
+priv fn strips4(kind: u64, w: [u8], scales: [u8], n: u64, q: [u8], unit: [f32], sum: [i32], mut dst: [f32], room: u64) { strips(kind,4,w,scales,n,q,unit,sum,mut dst,room) }
+priv fn strips8(kind: u64, w: [u8], scales: [u8], n: u64, q: [u8], unit: [f32], sum: [i32], mut dst: [f32], room: u64) { strips(kind,8,w,scales,n,q,unit,sum,mut dst,room) }
+
+/// Rows first..first+count of the matrix at data[p..] times the tn vectors in q, added to
+/// dst[i*room..]. A strip stays in the second level cache while every vector meets it.
+priv fn apply(data: [u8], p: u64, kind: u64, rows: u64, n: u64, first: u64, count: u64,
+              tn: u64, q: [u8], unit: [f32], sum: [i32], mut dst: [f32], room: u64) {
+    let nb = n/32
+    let compact = kind==FILE4_1B
+    let size = if compact { 258*nb } else { fast_size(kind,16,n) }
+    for j in first/16..(first+count)/16 {
+        let at = p+j*size
+        let w = data[at..at+block_bytes(kind)*nb]
+        let suffix = data[at+w.len()..at+size]
+        let row = 16*j-first
+        if compact {
+            let expanded = [0u8;2560]  // 16 * (COMPACT_COLS/32)
+            expand(data,p+rows/16*size,rows/16,j,suffix,mut expanded[0..16*nb])
+            apply_strip(FILE4,w,expanded[0..16*nb],n,tn,q,unit,sum,mut dst[row..],room)
+        } else {
+            apply_strip(kind,w,suffix,n,tn,q,unit,sum,mut dst[row..],room)
+        }
+    }
+}
+
+priv fn apply_strip(kind: u64, w: [u8], scales: [u8], n: u64, tn: u64, q: [u8],
+                    unit: [f32], sum: [i32], mut dst: [f32], room: u64) {
+    let nb = n/32
+    let t: u64 = 0
+    while t<tn {
+        let left = tn-t
+        let g: u64 = if left>=8 { 8 } else if left>=4 { 4 } else if left>=2 { 2 } else { 1 }
+        let a = q[t*n..(t+g)*n]
+        let u = unit[t*nb..(t+g)*nb]
+        let s = sum[t*nb..(t+g)*nb]
+        let at = t*room
+        if g==8 { strips8(kind,w,scales,n,a,u,s,mut dst[at..],room) } else if g==4 { strips4(kind,w,scales,n,a,u,s,mut dst[at..],room) }
+        else if g==2 { strips2(kind,w,scales,n,a,u,s,mut dst[at..],room) } else { strips1(kind,w,scales,n,a,u,s,mut dst[at..],room) }
+        t += g
+    }
+}
+
+// ---- one call ----
+
+// A hidden block between the lanes: 8 words of codes, the step, the sum, and nothing up to the end
+// of the cache line, so that no two lanes ever write to the same one.
+priv const REC: u64 = 16
+// Queues in the first block, away from those of the exact path.
+priv const FIRST: u64 = 8
+priv const SECOND: u64 = 24
+
+/// Whether j is one of the experts a token keeps: at least share of its best weight, and one of
+/// its most heaviest. 0 and 6 keep all.
+@inline(always)
+priv fn kept(weights: [f32], j: u64, share: f32, most: u64) -> bool {
+    let above: u64 = 0
+    let top = 0.0f32
+    for i in 0..6 {
+        top = std.f32.max(top,weights[i])
+        if weights[i]>weights[j] || (weights[i]==weights[j] && i<j) { above += 1 }
+    }
+    above<most && weights[j]>=share*top
+}
+
+/// One lane's partial statistics. Count vectors at channel zero, including
+/// when a gate vector is divided between workers in 32-channel jobs.
+pub struct Activation {
+    count: u64
+    square: Vec<f64>
+    absolute: Vec<f64>
+    peak: Vec<f32>
+    hist: Vec<u64>
+}
+
+pub fn Activation.new(n: u64) -> Activation {
+    Activation { count: 0, square: Vec.filled<f64>(n,0.0), absolute: Vec.filled<f64>(n,0.0),
+                 peak: Vec.filled<f32>(n,0.0), hist: Vec.filled<u64>(64,0) }
+}
+
+pub fn Activation.add(mut s: Activation, start: u64, values: [f32]) {
+    if start==0 { s.count += 1 }
+    for i in 0..values.len() {
+        let v = std.f32.abs(values[i])
+        let c = start+i
+        s.square[c] += v.to_f64()*v.to_f64()
+        s.absolute[c] += v.to_f64()
+        s.peak[c] = std.f32.max(s.peak[c],v)
+        // Half-octaves split at sqrt(2), rounded upwards to the next f32.
+        let b = v.to_bits()
+        let bin = 2*((b>>23).to_i32()-107) + (if (b&0x7fffff)>=0x3504f4 { 1i32 } else { 0i32 })
+        s.hist[std.num.clamp(bin,0,63).to_u64()] += 1
+    }
+}
+
+/// The exact path doesn't retain the gate. Replay just that projection
+/// from the same quantized inputs when a dump is explicitly requested.
+priv fn exact_gates(mut stat: Activation, data: [u8], base: [u64], x: [u16], ids: [u16],
+                    h: u64, m: u64, lane: u64, lanes: u64) {
+    let wide = wide_available()
+    let q = [0i32;5120]
+    let d = [0i32;4320]
+    let sc = [0.0f32;160]
+    let extra = [0.0f64;2560]
+    let row = [0i32;5120]
+    let gate = [0.0f32;32]
+    for t in 0..(x.len()/h) {
+        quant(x[t*h..(t+1)*h],mut q,mut sc)
+        digits(q,h,mut d)
+        if wide { whole(d[0..h/32*PANEL],h,mut q) }
+        let job = lane
+        while job<7*(m/32) {
+            let a = job/7*32
+            let e = if job%7==6 { 384u64 } else { ids[t*6+job%7].to_u64() }
+            multiply(data,base,base[e],0,h,m,e==384,a,32,[0u64],d,sc,[0u64],q,mut extra,mut row,mut gate,32,wide)
+            for j in 0..32 { gate[j] = widen(bf(gate[j])) }
+            stat.add(a,gate)
+            job += lanes
+        }
+    }
+}
+
+/// What a lane needs for itself in a call with fast experts. Kept between calls, so that they
+/// allocate nothing; every value is written before it is read.
+pub struct Local {
+    gates: Vec<Activation>  // empty unless collecting Phase 2 statistics
+    layer: u64
+    priv wide_x: Vec<f32>
+    priv xq: Vec<u8>        // the inputs
+    priv xu: Vec<f32>
+    priv xs: Vec<i32>
+    priv gq: Vec<u8>        // copies for an expert whose users are not neighbours
+    priv gu: Vec<f32>
+    priv gs: Vec<i32>
+    priv yq: Vec<u8>        // the hidden values
+    priv yu: Vec<f32>
+    priv ys: Vec<i32>
+    priv g: Vec<f32>        // gate and up, then the sums down
+    priv u: Vec<f32>
+    priv z: Vec<f32>
+    priv total: Vec<f32>
+}
+
+/// Room for calls of up to rows tokens.
+pub fn Local.new(rows: u64, h: u64, m: u64) -> Local {
+    assert rows>=1 && rows<=MOST_ROWS && h%32==0 && m%32==0
+    let nb = rows*(h/32)
+    let mb = rows*7*(m/32)
+    Local {
+        gates: [], layer: 0,
+        wide_x: Vec.filled<f32>(h,0.0),
+        xq: Vec.filled<u8>(rows*h,0), xu: Vec.filled<f32>(nb,0.0), xs: Vec.filled<i32>(nb,0),
+        gq: Vec.filled<u8>(rows*h,0), gu: Vec.filled<f32>(nb,0.0), gs: Vec.filled<i32>(nb,0),
+        yq: Vec.filled<u8>(rows*7*m,0), yu: Vec.filled<f32>(mb,0.0), ys: Vec.filled<i32>(mb,0),
+        g: Vec.filled<f32>(rows*32,0.0), u: Vec.filled<f32>(rows*32,0.0),
+        z: Vec.filled<f32>(rows*32,0.0), total: Vec.filled<f32>(rows*32,0.0),
+    }
+}
+
+/// Bytes of its arrays.
+pub fn Local.size(a: Local) -> u64 {
+    a.xq.len()+a.gq.len()+a.yq.len()+4*(a.wide_x.len()+a.xu.len()+a.xs.len()+a.gu.len()+a.gs.len()+a.yu.len()+a.ys.len()
+        +a.g.len()+a.u.len()+a.z.len()+a.total.len())
+}
+
+/// run with a lane's own Local, which must have room for the tokens of x.
+pub fn run_with(mut own: Local, tree: Tree, mut timing: Phases, data: [u8], base: [u64], x: [u16], ids: [u16], weights: [f32],
+                h: u64, m: u64, lane: u64, team: std.sync.Barrier, scratch: [Block], out: [Atomic<u16>]) {
+    if base.len()==FAST_LEN { fast_with(mut own,tree,mut timing,data,base,x,ids,weights,h,m,lane,team,scratch,out) }
+    else {
+        if own.gates.len()!=0 { exact_gates(mut own.gates[own.layer],data,base,x,ids,h,m,lane,team.parties()) }
+        run(tree,mut timing,data,base,x,ids,weights,h,m,lane,team,scratch,out)
+    }
+}
+
+/// The same for callers that keep no Local.
+priv fn fast(tree: Tree, mut timing: Phases, data: [u8], base: [u64], x: [u16], ids: [u16], weights: [f32], h: u64, m: u64,
+             lane: u64, team: std.sync.Barrier, scratch: [Block], out: [Atomic<u16>]) {
+    let own = Local.new(x.len()/h,h,m)
+    fast_with(mut own,tree,mut timing,data,base,x,ids,weights,h,m,lane,team,scratch,out)
+}
+
+/// forward for a layer loaded with the fast experts, up to MOST_ROWS tokens. One meeting inside.
+priv fn fast_with(mut own: Local, tree: Tree, mut timing: Phases, data: [u8], base: [u64], x: [u16], ids: [u16], weights: [f32], h: u64, m: u64,
+                  lane: u64, team: std.sync.Barrier, scratch: [Block], out: [Atomic<u16>]) {
+    let rows = x.len()/h
+    let nb = h/32
+    let mb = m/32
+    assert h%32==0 && m%32==0 && rows>=1 && rows<=MOST_ROWS && x.len()==rows*h
+    assert ids.len()==rows*6 && weights.len()==ids.len() && out.len()==rows*h
+    assert (scratch.len()-1)*32>=rows*7*mb*REC
+    assert own.wide_x.len()==h && own.xq.len()>=rows*h && own.yq.len()>=rows*7*m && own.g.len()>=rows*32
+    let kinds = [base[385],base[386]]
+    let share = std.f32.from_bits(base[387].to_u32())
+    let most = base[388]
+
+    // Every expert in use once, by number, with the places (7*token + choice) that use it, by token.
+    // The vectors of its users are side by side in this order everywhere below.
+    let count = [0u64;385]
+    let use = [false;384]
+    for i in 0..ids.len() {
+        use[i] = kept(weights[i/6*6..i/6*6+6],i%6,share,most)
+        if use[i] { count[ids[i].to_u64()] += 1 }
+    }
+    count[384] = rows
+    let uses = [0u64;448]
+    let chosen = [0u64;385]
+    let from = [0u64;386]
+    let place = [0u64;385]
+    let experts: u64 = 0
+    let filled: u64 = 0
+    for id in 0..385 {
+        if count[id]==0 { continue }
+        chosen[experts] = id
+        place[id] = filled
+        filled += count[id]
+        experts += 1
+        from[experts] = filled
+    }
+    for i in 0..rows*7 {
+        let id = if i%7==6 { 384u64 } else if use[i/7*6+i%7] { ids[i/7*6+i%7].to_u64() } else { continue }
+        uses[place[id]] = i
+        place[id] += 1
+    }
+
+    // Every lane prepares the inputs for itself: less work than meeting for them, and they land
+    // in its own cache.
+    for t in 0..rows {
+        for i in 0..h { own.wide_x[i] = widen(x[t*h+i]) }
+        bytes_of(own.wide_x,mut own.xq[t*h..(t+1)*h],mut own.xu[t*nb..(t+1)*nb],mut own.xs[t*nb..(t+1)*nb])
+    }
+    let ready: u64 = 385        // the expert whose copies are in gq
+    let hid = [0.0f32;32]
+    let hq = [0u8;32]
+    let hu = [0.0f32;1]
+    let hs = [0i32;1]
+    // Gate and up, 32 rows of one expert a job, all its tokens at once.
+    let threads = team.parties()
+    // One range across all experts, including the shared one. Boundaries
+    // are 32-row quantization blocks. No meeting between experts.
+    let cursor = tree.part(lane,threads,experts*mb)
+    let end = if tree.fixed { tree.part(lane+1,threads,experts*mb) } else { experts*mb }
+    loop {
+        let job = if tree.fixed { cursor } else { scratch[0].aux[FIRST].fetch_add(1,.Relaxed).to_u64() }
+        cursor += 1
+        if job>=end { break }
+        let e = if tree.fixed { job%experts } else { job/mb }
+        let a = if tree.fixed { job/experts*32 } else { job%mb*32 }
+        let users = uses[from[e]..from[e+1]]
+        let tn = users.len()
+        let kind = kinds[if chosen[e]==384 { 1 } else { 0 }]
+        let size = fast_size(kind,m,h)
+        let p = base[chosen[e]]
+        for i in 0..tn*32 { own.g[i] = 0.0; own.u[i] = 0.0 }
+        let first = users[0]/7
+        let near = users[tn-1]/7-first==tn-1
+        if !near && ready!=e {
+            for k in 0..tn {
+                let t = users[k]/7
+                for i in 0..h { own.gq[k*h+i] = own.xq[t*h+i] }
+                for i in 0..nb { own.gu[k*nb+i] = own.xu[t*nb+i]; own.gs[k*nb+i] = own.xs[t*nb+i] }
+            }
+            ready = e
+        }
+        let q = if near { own.xq[first*h..(first+tn)*h] } else { own.gq[0..tn*h] }
+        let qu = if near { own.xu[first*nb..(first+tn)*nb] } else { own.gu[0..tn*nb] }
+        let qs = if near { own.xs[first*nb..(first+tn)*nb] } else { own.gs[0..tn*nb] }
+        apply(data,p,kind,m,h,a,32,tn,q,qu,qs,mut own.g,32)
+        apply(data,p+size+fast_size(kind,h,m),kind,m,h,a,32,tn,q,qu,qs,mut own.u,32)
+        for k in 0..tn {
+            let who = users[k]
+            if own.gates.len()!=0 { own.gates[own.layer].add(a,own.g[k*32..(k+1)*32]) }
+            activate(own.g[k*32..],own.u[k*32..],if chosen[e]==384 { 1.0f32 } else { weights[who/7*6+who%7] },mut hid)
+            bytes_of(hid,mut hq,mut hu,mut hs)
+            let at = 32+((from[e]+k)*mb+a/32)*REC
+            let line = scratch[at/32].aux[at%32..at%32+REC]
+            for i in 0..8 { line[i].store(std.bytes.load_u32_le(hq,4*i).to_i32(),.Relaxed) }
+            line[8].store(hu[0].to_bits().to_i32(),.Relaxed)
+            line[9].store(hs[0],.Relaxed)
+        }
+    }
+    // Nobody is in the second queue before this meeting, nor in the first one after it.
+    if lane==0 && !tree.fixed { scratch[0].aux[SECOND].store(0,.Relaxed) }
+    join_all(tree,team,lane,mut timing)
+    timing.mark(11)
+    if lane==0 && !tree.fixed { scratch[0].aux[FIRST].store(0,.Relaxed) }
+
+    for k in 0..filled*mb {
+        let at = 32+k*REC
+        let line = scratch[at/32].aux[at%32..at%32+REC]
+        for i in 0..8 { std.bytes.store_u32_le_slice(mut own.yq,k*32+4*i,line[i].load(.Relaxed).to_u32()) }
+        own.yu[k] = std.f32.from_bits(line[8].load(.Relaxed).to_u32())
+        own.ys[k] = line[9].load(.Relaxed)
+    }
+    // Down: a range of outputs a job, all experts, so nobody has to add up other lanes' sums.
+    // More experts make a row dearer, so the ranges shrink.
+    let chunk: u64 = if tree.fixed || h<=512 || experts>32 { 16 } else { 32 }
+    cursor = tree.part(lane,threads,h/chunk)
+    let stop = if tree.fixed { tree.part(lane+1,threads,h/chunk)*chunk } else { h }
+    loop {
+        let lo = (if tree.fixed { cursor } else { scratch[0].aux[SECOND].fetch_add(1,.Relaxed).to_u64() })*chunk
+        cursor += 1
+        if lo>=stop { break }
+        let some = std.num.min(chunk,h-lo)
+        for i in 0..rows*chunk { own.total[i] = 0.0 }
+        for e in 0..experts {
+            let a = from[e]
+            let b = from[e+1]
+            let kind = kinds[if chosen[e]==384 { 1 } else { 0 }]
+            for i in 0..(b-a)*chunk { own.z[i] = 0.0 }
+            apply(data,base[chosen[e]]+fast_size(kind,m,h),kind,h,m,lo,some,b-a,own.yq[a*m..b*m],own.yu[a*mb..b*mb],own.ys[a*mb..b*mb],mut own.z,chunk)
+            for k in a..b {
+                let t = uses[k]/7
+                for i in 0..some { own.total[t*chunk+i] += own.z[(k-a)*chunk+i] }
+            }
+        }
+        for t in 0..rows {
+            for i in 0..some { out[t*h+lo+i].store(bf(own.total[t*chunk+i]),.Relaxed) }
+        }
+    }
+}
+
+/// Quantize consecutive blocks of 32 inputs for the dense BITS4 kernel.
+pub fn quantize_input(x: [f32], mut q: [u8], mut unit: [f32], mut sum: [i32]) {
+    bytes_of(x,mut q,mut unit,mut sum)
+}
+
+/// Add nr rows (whole strips) to each of tn output vectors, stride floats apart.
+pub fn apply_bits4(data: [u8], at: u64, cols: u64, row0: u64, nr: u64, tn: u64,
+                   q: [u8], qu: [f32], qs: [i32], mut out: [f32], stride: u64) {
+    assert row0%16==0 && nr%16==0 && cols%32==0
+    apply(data,at,BITS4,row0+nr,cols,row0,nr,tn,q,qu,qs,mut out,stride)
+}

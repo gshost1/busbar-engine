@@ -1,0 +1,218 @@
+namespace attention;
+
+@inline(always)
+priv fn splat(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+@inline(always)
+priv fn floats(bits: simd<u32, 8>) -> simd<f32, 8> {
+    let tmp = [0u8; 32]
+    bits.store(mut tmp, 0)
+    std.simd.f32x8.load(tmp, 0)
+}
+
+@inline(always)
+priv fn flush(x: simd<f32, 8>) -> simd<f32, 8> {
+    let tmp = [0u8; 32]
+    x.store(mut tmp, 0)
+    let bits = std.simd.u32x8.load(tmp, 0)
+    floats(std.simd.u32x8.select((bits & splat(0x7f800000)) == splat(0), bits & splat(0x80000000), bits))
+}
+
+// Normalize all 32 E4M3 magnitudes in parallel. Units are 1/8 exponent
+// steps, biased by 17 so the smallest nonzero code still maps to 1.
+@inline(always)
+priv fn normalize(raw: simd<u32, 8>) -> simd<u32, 8> {
+    let tmp = [0u8; 32]
+    raw.store(mut tmp, 0)
+    let m = std.simd.u8x32.load(tmp, 0) & std.simd.u8x32.splat(127)
+    let lut = std.simd.u8x32.from_array([
+        17,17,10,7,4,3,2,1,0,0,0,0,0,0,0,0,
+        17,17,10,7,4,3,2,1,0,0,0,0,0,0,0,0])
+    let v = m + std.simd.u8x32.splat(17) - lut.swizzle(m)
+    v.store(mut tmp, 0)
+    std.simd.u32x8.load(tmp, 0)
+}
+
+// Valid recovered blocks have finite weights. A scaled exponent <= 0
+// becomes signed zero at the BF16 dot input, including scale byte zero.
+@inline(always) @overflow(wrap)
+priv fn expand(m: simd<u32, 8>, raw: simd<u32, 8>, scale: u32, shift: u32) -> simd<f32, 8> {
+    let v = (m >> splat(shift)) & splat(255)
+    let biased = v + splat(scale * 8)
+    let normal = (v != splat(0)) & (biased >= splat(81))
+    let bits = (biased - splat(73)) << splat(20)
+    let sign = (raw << splat(24 - shift)) & splat(0x80000000)
+    floats(sign | std.simd.u32x8.select(normal, bits, splat(0)))
+}
+
+// Lane k of the two vectors holds pair 2k and pair 2k+1, respectively.
+// Preserve the AVX512 reduce_add tree even on a 256-bit backend.
+@inline(always)
+priv fn reduce(a: simd<f32, 8>, b: simd<f32, 8>) -> f32 {
+    let x = a.to_array()
+    let y = b.to_array()
+    let even = ((x[4]+x[0])+(x[6]+x[2])) + ((x[5]+x[1])+(x[7]+x[3]))
+    let odd = ((y[4]+y[0])+(y[6]+y[2])) + ((y[5]+y[1])+(y[7]+y[3]))
+    even + odd
+}
+
+@inline(always)
+priv fn block(d: [u8], at: u64, scale: u32, x: [f32], j: u64,
+              mut a: simd<f32, 8>, mut b: simd<f32, 8>) {
+    let raw = std.simd.u32x8.load(d, at)
+    let m = normalize(raw)
+    a = flush(expand(m,raw,scale,8).fma(std.simd.f32x8.load_slice(x,j+8),a))
+    b = flush(expand(m,raw,scale,24).fma(std.simd.f32x8.load_slice(x,j+24),b))
+    a = flush(expand(m,raw,scale,0).fma(std.simd.f32x8.load_slice(x,j),a))
+    b = flush(expand(m,raw,scale,16).fma(std.simd.f32x8.load_slice(x,j+16),b))
+}
+
+priv fn dot(d: [u8], w: u64, sc: u64, x: [f32], n: u64) -> f32 {
+    let a = std.simd.f32x8.splat(0.0)
+    let b = a
+    let c = a
+    let e = a
+    let i: u64 = 0
+    while i < n {
+        block(d,w+i,d[sc+i/32].to_u32(),x,i,mut a,mut b)
+        block(d,w+i+32,d[sc+i/32+1].to_u32(),x,i+32,mut c,mut e)
+        i += 64
+    }
+    ((0.0f64 + reduce(a,b).to_f64()) + reduce(c,e).to_f64()).to_f32()
+}
+
+priv fn pack(d: [u8], at: u64, n: u64, mut x: [f32]) {
+    for i in 0..n {
+        let bits = std.bytes.load_u16_le(d,at+2*i).to_u32() << 16
+        let v = if (bits & 0x7f800000) == 0 { bits & 0x80000000 } else { bits }
+        x[i/32*32 + (i%4)*8 + (i%32)/4] = std.f32.from_bits(v)
+    }
+}
+
+// A power-of-two scale can move to the activation only when both
+// factorizations stay normal (or signed zero). Match lookup8's limits.
+@overflow(wrap)
+priv fn prepare(d: [u8], at: u64, sc: u64, n: u64, mut shifted: [u8]) -> bool {
+    prepare_input(d, at, d, sc, n, mut shifted)
+}
+
+@overflow(wrap)
+priv fn prepare_input(d: [u8], at: u64, scales: [u8], sc: u64, n: u64, mut shifted: [u8]) -> bool {
+    let z = std.simd.i16x16.splat(0)
+    for k in 0..(n/32) {
+        let scale = scales[sc+k].to_i16()
+        if scale < 10 || scale > 246 { return false }
+        let delta = std.simd.i16x16.splat(scale - 127)
+        for j in 0..2 {
+            let off = k*64 + j*32
+            let bits = std.simd.i16x16.load(d,at+off)
+            let mag = bits & std.simd.i16x16.splat(32767)
+            let exp = mag >> std.simd.i16x16.splat(7)
+            let e = exp + delta
+            let valid = (exp > z) & (exp < std.simd.i16x16.splat(255)) &
+                        (e >= std.simd.i16x16.splat(10)) & (e <= std.simd.i16x16.splat(245))
+            if !(valid | (mag == z)).all() { return false }
+            let v = bits + (delta << std.simd.i16x16.splat(7))
+            std.simd.i16x16.select(mag == z,bits,v).store(mut shifted,off)
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn sum16(v: simd<f32, 16>) -> f32 {
+    let x = std.simd.f32x16.to_array(v)
+    let even = ((x[8]+x[0])+(x[12]+x[4])) + ((x[10]+x[2])+(x[14]+x[6]))
+    let odd = ((x[9]+x[1])+(x[13]+x[5])) + ((x[11]+x[3])+(x[15]+x[7]))
+    even + odd
+}
+
+@inline(always)
+priv fn finish(a: simd<f32, 16>, b: simd<f32, 16>) -> f32 {
+    ((0.0f64 + sum16(a).to_f64()) + sum16(b).to_f64()).to_f32()
+}
+
+// Four rows per pass leave ways for activations at 4/8 KiB row strides.
+// Keep the full tile as the prefetch boundary and preserve each dot's order.
+// The two permutes index the low/high BF16 bytes by magnitude. Bit 7 is
+// the sign, ignored by the index and restored before interleaving.
+@target_feature(x86: "avx512_vbmi", x86: "avx512_bf16")
+@overflow(wrap)
+priv fn tile8(d: [u8], w: u64, n: u64, shifted: [u8], mut out: [f32], pos: u64) {
+    assert n <= 8192 && n%64 == 0 && w <= d.len() && 8*n <= d.len()-w
+    assert 2*n <= shifted.len()
+    let lo0 = std.simd.u8x64.from_array([
+        0,0,128,192,0,32,64,96,128,144,160,176,192,208,224,240,
+        0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,
+        0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,
+        0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240])
+    let lo1 = std.simd.u8x64.from_array([
+        0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,
+        0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,
+        0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,
+        0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240])
+    let hi0 = std.simd.u8x64.from_array([
+        0,59,59,59,60,60,60,60,60,60,60,60,60,60,60,60,
+        61,61,61,61,61,61,61,61,61,61,61,61,61,61,61,61,
+        62,62,62,62,62,62,62,62,62,62,62,62,62,62,62,62,
+        63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63])
+    let hi1 = std.simd.u8x64.from_array([
+        64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
+        65,65,65,65,65,65,65,65,65,65,65,65,65,65,65,65,
+        66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,
+        67,67,67,67,67,67,67,67,67,67,67,67,67,67,67,67])
+    let first = std.simd.u8x64.from_array([
+        0,64,1,65,2,66,3,67,4,68,5,69,6,70,7,71,
+        8,72,9,73,10,74,11,75,12,76,13,77,14,78,15,79,
+        16,80,17,81,18,82,19,83,20,84,21,85,22,86,23,87,
+        24,88,25,89,26,90,27,91,28,92,29,93,30,94,31,95])
+    let second = std.simd.u8x64.from_array([
+        32,96,33,97,34,98,35,99,36,100,37,101,38,102,39,103,
+        40,104,41,105,42,106,43,107,44,108,45,109,46,110,47,111,
+        48,112,49,113,50,114,51,115,52,116,53,117,54,118,55,119,
+        56,120,57,121,58,122,59,123,60,124,61,125,62,126,63,127])
+    let sign = std.simd.u8x64.splat(128)
+    let zero = std.simd.f32x16.splat(0.0)
+    let tile = d[w..w+8*n]
+    for pass in 0..2 {
+        let base = pass*4
+        let a0 = zero
+        let b0 = zero
+        let a1 = zero
+        let b1 = zero
+        let a2 = zero
+        let b2 = zero
+        let a3 = zero
+        let b3 = zero
+        let j: u64 = 0
+        while j < n {
+            let x0 = std.simd.u8x64.load(shifted,2*j)
+            let x1 = std.simd.u8x64.load(shifted,2*j+64)
+            let c0 = std.simd.u8x64.load_ahead(tile,(base+0)*n+j)
+            let l0 = std.simd.u8x64.perm2(lo0,c0,lo1)
+            let h0 = std.simd.u8x64.perm2(hi0,c0,hi1) | (c0 & sign)
+            a0 = std.simd.f32x16.bfdot(a0,std.simd.u8x64.perm2(l0,first,h0),x0)
+            b0 = std.simd.f32x16.bfdot(b0,std.simd.u8x64.perm2(l0,second,h0),x1)
+            let c1 = std.simd.u8x64.load_ahead(tile,(base+1)*n+j)
+            let l1 = std.simd.u8x64.perm2(lo0,c1,lo1)
+            let h1 = std.simd.u8x64.perm2(hi0,c1,hi1) | (c1 & sign)
+            a1 = std.simd.f32x16.bfdot(a1,std.simd.u8x64.perm2(l1,first,h1),x0)
+            b1 = std.simd.f32x16.bfdot(b1,std.simd.u8x64.perm2(l1,second,h1),x1)
+            let c2 = std.simd.u8x64.load_ahead(tile,(base+2)*n+j)
+            let l2 = std.simd.u8x64.perm2(lo0,c2,lo1)
+            let h2 = std.simd.u8x64.perm2(hi0,c2,hi1) | (c2 & sign)
+            a2 = std.simd.f32x16.bfdot(a2,std.simd.u8x64.perm2(l2,first,h2),x0)
+            b2 = std.simd.f32x16.bfdot(b2,std.simd.u8x64.perm2(l2,second,h2),x1)
+            let c3 = std.simd.u8x64.load_ahead(tile,(base+3)*n+j)
+            let l3 = std.simd.u8x64.perm2(lo0,c3,lo1)
+            let h3 = std.simd.u8x64.perm2(hi0,c3,hi1) | (c3 & sign)
+            a3 = std.simd.f32x16.bfdot(a3,std.simd.u8x64.perm2(l3,first,h3),x0)
+            b3 = std.simd.f32x16.bfdot(b3,std.simd.u8x64.perm2(l3,second,h3),x1)
+            j += 64
+        }
+        out[pos+base+0] = finish(a0,b0)
+        out[pos+base+1] = finish(a1,b1)
+        out[pos+base+2] = finish(a2,b2)
+        out[pos+base+3] = finish(a3,b3)
+    }
+}

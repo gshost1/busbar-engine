@@ -1,0 +1,250 @@
+namespace experts;
+
+// The fast experts for a step of a long prompt: hundreds or thousands of tokens at once.
+//
+// forward takes at most 64 tokens, of which few share an expert, so nearly every token pays for reading
+// its experts from memory. With 1000 tokens an expert has 16 users on average, with 2000 it has 32: its
+// weights are read once for all of them, and what limits the step is arithmetic.
+//
+// A lane works for one expert at a time on tiles of rows, with that expert's tokens in groups of GROUP, so
+// that the tokens' activations stay in the second cache. The kernels, and the order of the sums (experts
+// ascending, the shared one last), are those of fast_with: the outputs are the same bits.
+//
+// Per step and layer: every lane calls put for tokens of its own, all meet, up, all meet, down, all meet.
+
+priv const GROUP: u64 = 64
+priv const DOWN_ROWS: u64 = 160
+
+/// What the lanes share, with room for cap tokens.
+pub struct Many {
+    cap: u64
+    h: u64
+    m: u64
+    priv q: Vec<Atomic<u64>>        // [token][h/8] activations as signed bytes
+    priv unit: Vec<Atomic<u32>>     // [token][h/32]
+    priv sum: Vec<Atomic<i32>>
+    ids: Vec<Atomic<u16>>           // [token][6]
+    weights: Vec<Atomic<u32>>
+    priv yq: Vec<Atomic<u64>>       // [use][m/8] hidden values, uses by expert, then token
+    priv yu: Vec<Atomic<u32>>
+    priv ys: Vec<Atomic<i32>>
+    out: Vec<Atomic<u16>>           // [token][h] BF16
+    priv next: Vec<Atomic<u64>>
+}
+
+pub fn Many.new(cap: u64, h: u64, m: u64) -> Many {
+    assert h%32==0 && m%32==0
+    Many {
+        cap, h, m,
+        q: [Atomic.new<u64>(0) for i in 0..cap*(h/8)],
+        unit: [Atomic.new<u32>(0) for i in 0..cap*(h/32)], sum: [Atomic.new<i32>(0) for i in 0..cap*(h/32)],
+        ids: [Atomic.new<u16>(0) for i in 0..cap*6], weights: [Atomic.new<u32>(0) for i in 0..cap*6],
+        yq: [Atomic.new<u64>(0) for i in 0..cap*7*(m/8)],
+        yu: [Atomic.new<u32>(0) for i in 0..cap*7*(m/32)], ys: [Atomic.new<i32>(0) for i in 0..cap*7*(m/32)],
+        out: [Atomic.new<u16>(0) for i in 0..cap*h],
+        next: [Atomic.new<u64>(0) for i in 0..48],
+    }
+}
+
+pub fn many_bytes(cap: u64, h: u64, m: u64) -> u64 { cap*(h + h/4 + 36 + 7*(m + m/4) + 2*h) }
+
+/// What a lane keeps for itself.
+pub struct ManyLocal {
+    priv wide: Vec<f32>
+    priv q: Vec<u8>
+    priv unit: Vec<f32>
+    priv sum: Vec<i32>
+    priv g: Vec<f32>
+    priv u: Vec<f32>
+    priv z: Vec<f32>
+    priv total: Vec<f32>
+    priv uses: Vec<u64>             // 7*token + choice, by expert, then token
+    priv chosen: Vec<u64>
+    priv from: Vec<u64>
+}
+
+pub fn ManyLocal.new(cap: u64, h: u64, m: u64) -> ManyLocal {
+    let long = std.num.max(h,m)
+    ManyLocal {
+        wide: Vec.filled<f32>(h,0.0),
+        q: Vec.filled<u8>(GROUP*long,0), unit: Vec.filled<f32>(GROUP*(long/32),0.0), sum: Vec.filled<i32>(GROUP*(long/32),0),
+        g: Vec.filled<f32>(GROUP*m,0.0), u: Vec.filled<f32>(GROUP*m,0.0),
+        z: Vec.filled<f32>(GROUP*DOWN_ROWS,0.0), total: Vec.filled<f32>(cap*DOWN_ROWS,0.0),
+        uses: Vec.filled<u64>(7*cap,0), chosen: [], from: [],
+    }
+}
+
+pub fn many_local_bytes(cap: u64, h: u64, m: u64) -> u64 { GROUP*(5*std.num.max(h,m)/4 + 8*m + 4*DOWN_ROWS) + 4*h + cap*(4*DOWN_ROWS + 56) }
+
+/// The input x (BF16) and the choice of token t.
+pub fn Many.put(a: Many, mut own: ManyLocal, t: u64, x: [u16], ids: [u16], weights: [f32]) {
+    let h = a.h
+    let nb = h/32
+    assert t<a.cap && x.len()==h && ids.len()==6 && weights.len()==6
+    for i in 0..h { own.wide[i] = widen(x[i]) }
+    bytes_of(own.wide,mut own.q[0..h],mut own.unit[0..nb],mut own.sum[0..nb])
+    give_bytes(own.q[0..h],a.q[t*(h/8)..(t+1)*(h/8)])
+    for i in 0..nb { a.unit[t*nb+i].store(own.unit[i].to_bits(),.Relaxed); a.sum[t*nb+i].store(own.sum[i],.Relaxed) }
+    for i in 0..6 { a.ids[6*t+i].store(ids[i],.Relaxed); a.weights[6*t+i].store(weights[i].to_bits(),.Relaxed) }
+}
+
+priv fn give_bytes(x: [u8], out: [Atomic<u64>]) {
+    assert x.len()==8*out.len()
+    for i in 0..out.len() { out[i].store(std.bytes.load_u64_le(x,8*i),.Relaxed) }
+}
+
+priv fn take_bytes(x: [Atomic<u64>], mut out: [u8]) {
+    assert out.len()==8*x.len()
+    for i in 0..x.len() { std.bytes.store_u64_le_slice(mut out,8*i,x[i].load(.Relaxed)) }
+}
+
+priv fn take_units(u: [Atomic<u32>], s: [Atomic<i32>], mut unit: [f32], mut sum: [i32]) {
+    assert u.len()==unit.len() && s.len()==u.len() && sum.len()==u.len()
+    for i in 0..u.len() { unit[i] = std.f32.from_bits(u[i].load(.Relaxed)); sum[i] = s[i].load(.Relaxed) }
+}
+
+/// Nobody may be in up or down, or enter them before the next meeting.
+pub fn Many.rewind(a: Many) { a.next[16].store(0,.Relaxed) }
+
+/// By expert, who uses it. Every lane finds the same.
+priv fn sort_uses(a: Many, mut own: ManyLocal, base: [u64], rows: u64) {
+    let share = std.f32.from_bits(base[387].to_u32())
+    let most = base[388]
+    let count = [0u64;385]
+    let w = [0.0f32;6]
+    let keep = Vec.filled<u16>(6*rows,385)
+    for t in 0..rows {
+        for i in 0..6 { w[i] = std.f32.from_bits(a.weights[6*t+i].load(.Relaxed)) }
+        for i in 0..6 {
+            if !kept(w,i,share,most) { continue }
+            let id = a.ids[6*t+i].load(.Relaxed)
+            keep[6*t+i] = id
+            count[id.to_u64()] += 1
+        }
+    }
+    count[384] = rows
+    let place = [0u64;385]
+    own.chosen = []
+    own.from = [0]
+    let filled: u64 = 0
+    for id in 0..385 {
+        if count[id]==0 { continue }
+        place[id] = filled
+        filled += count[id]
+        own.chosen.push(id)
+        own.from.push(filled)
+    }
+    for t in 0..rows {
+        for i in 0..7 {
+            let id = if i==6 { 384u64 } else { keep[6*t+i].to_u64() }
+            if id==385 { continue }
+            own.uses[place[id]] = 7*t+i
+            place[id] += 1
+        }
+    }
+}
+
+/// Gate and up of every expert for the first rows tokens.
+pub fn Many.up(a: Many, mut own: ManyLocal, data: [u8], base: [u64], rows: u64, lanes: u64) {
+    assert base.len()==FAST_LEN && rows>=1 && rows<=a.cap
+    let h = a.h
+    let m = a.m
+    let nb = h/32
+    let mb = m/32
+    sort_uses(a,mut own,base,rows)
+    // Jobs of about the same work, many for each lane: an expert's rows times its tokens.
+    let want = std.num.clamp(own.from[own.chosen.len()]*m/(32*lanes),512u64,18432u64)
+    let hid = [0.0f32;32]
+    let hq = [0u8;32]
+    let hu = [0.0f32;1]
+    let hs = [0i32;1]
+    let mine = a.next[16].fetch_add(1,.Relaxed)
+    let job: u64 = 0
+    let held: u64 = 0xffffffffffffffff      // the group whose inputs are in own.q
+    for back in 0..own.chosen.len() {
+        // The shared expert first, as it has the most work.
+        let e = own.chosen.len()-1-back
+        let id = own.chosen[e]
+        let kind = if id==384 { base[386] } else { base[385] }
+        let size = fast_size(kind,m,h)
+        let p = base[id]
+        let k0 = own.from[e]
+        while k0<own.from[e+1] {
+            let tn = std.num.min(own.from[e+1]-k0,GROUP)
+            let tile = std.num.clamp((want+32*tn-1)/(32*tn)*32,32u64,m)
+            let r: u64 = 0
+            while r<m {
+                let some = std.num.min(tile,m-r)
+                if job!=mine { job += 1; r += some; continue }
+                job += 1
+                mine = a.next[16].fetch_add(1,.Relaxed)
+                if held!=k0 {
+                    held = k0
+                    for k in 0..tn {
+                        let t = own.uses[k0+k]/7
+                        take_bytes(a.q[t*(h/8)..(t+1)*(h/8)],mut own.q[k*h..(k+1)*h])
+                        take_units(a.unit[t*nb..(t+1)*nb],a.sum[t*nb..(t+1)*nb],mut own.unit[k*nb..(k+1)*nb],mut own.sum[k*nb..(k+1)*nb])
+                    }
+                }
+                for i in 0..tn*some { own.g[i] = 0.0; own.u[i] = 0.0 }
+                apply(data,p,kind,m,h,r,some,tn,own.q[0..tn*h],own.unit[0..tn*nb],own.sum[0..tn*nb],mut own.g,some)
+                apply(data,p+size+fast_size(kind,h,m),kind,m,h,r,some,tn,own.q[0..tn*h],own.unit[0..tn*nb],own.sum[0..tn*nb],mut own.u,some)
+                for k in 0..tn {
+                    let who = own.uses[k0+k]
+                    let w = if id==384 { 1.0f32 } else { std.f32.from_bits(a.weights[who/7*6+who%7].load(.Relaxed)) }
+                    for b in 0..some/32 {
+                        let at = k*some+32*b
+                        activate(own.g[at..at+32],own.u[at..at+32],w,mut hid)
+                        bytes_of(hid,mut hq,mut hu,mut hs)
+                        let to = (k0+k)*mb+r/32+b
+                        give_bytes(hq,a.yq[4*to..4*to+4])
+                        a.yu[to].store(hu[0].to_bits(),.Relaxed)
+                        a.ys[to].store(hs[0],.Relaxed)
+                    }
+                }
+                r += some
+            }
+            k0 += tn
+        }
+    }
+}
+
+/// The outputs: a lane adds up all experts for rows of its own.
+pub fn Many.down(a: Many, mut own: ManyLocal, data: [u8], base: [u64], rows: u64, lane: u64, lanes: u64) {
+    let h = a.h
+    let m = a.m
+    let mb = m/32
+    let strips = h/16
+    let lo = strips*lane/lanes*16
+    let end = strips*(lane+1)/lanes*16
+    while lo<end {
+        let some = std.num.min(end-lo,DOWN_ROWS)
+        for i in 0..rows*some { own.total[i] = 0.0 }
+        for e in 0..own.chosen.len() {
+            let id = own.chosen[e]
+            let kind = if id==384 { base[386] } else { base[385] }
+            let k0 = own.from[e]
+            while k0<own.from[e+1] {
+                let tn = std.num.min(own.from[e+1]-k0,GROUP)
+                take_bytes(a.yq[k0*(m/8)..(k0+tn)*(m/8)],mut own.q[0..tn*m])
+                take_units(a.yu[k0*mb..(k0+tn)*mb],a.ys[k0*mb..(k0+tn)*mb],mut own.unit[0..tn*mb],mut own.sum[0..tn*mb])
+                for i in 0..tn*some { own.z[i] = 0.0 }
+                apply(data,base[id]+fast_size(kind,m,h),kind,h,m,lo,some,tn,own.q[0..tn*m],own.unit[0..tn*mb],own.sum[0..tn*mb],mut own.z,some)
+                for k in 0..tn {
+                    let t = own.uses[k0+k]/7
+                    add_all(own.z[k*some..(k+1)*some],mut own.total[t*some..(t+1)*some])
+                }
+                k0 += tn
+            }
+        }
+        for t in 0..rows {
+            for i in 0..some { a.out[t*h+lo+i].store(bf(own.total[t*some+i]),.Relaxed) }
+        }
+        lo += some
+    }
+}
+
+priv fn add_all(x: [f32], mut out: [f32]) {
+    assert x.len()==out.len()
+    for i in 0..x.len() { out[i] += x[i] }
+}

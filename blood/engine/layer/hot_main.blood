@@ -1,0 +1,134 @@
+namespace ds.hot_main;
+
+// Checks of what a step should not do again and again, on a synthetic model with made-up states.
+//   hot experts MODEL LANES     fast experts: heap allocations of a call once the lanes have their arrays, and the output
+//   hot rows MODEL POSITION LANES     compressed rows scored with and without the candidate blocks, and what is chosen
+// Hashes are over exact bits, so that the output of two builds can be compared as well.
+
+priv fn made_up(seed: u64) -> f32 { seed.to_f32()/1073741824.0 - 1.0 }
+priv fn next(s: u64) -> u64 { s*48271 % 2147483647 }
+
+priv fn open(path: str, first: u64, last: u64) -> ds.Model needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel, std.sys.IoError } {
+    ds.Model.open(path, first, last, ds.Want { weights: true, embd: false, head_out: false, raw: false })?
+}
+
+priv fn experts_of(m: ds.Model, lanes: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let n = m.hp.n
+    let pk = m.packs[0]
+    let good = true
+    if pk.base.len() != experts.FAST_LEN { std.sys.Stdio.eprintln("not fast experts: set BLOOD_EXPERTS=fast"); return false }
+    let cpus = "0"
+    for i in 1..lanes { cpus = "$cpus,$i" }
+    let ids = [i for i in 0..lanes]
+    for rows in [1u64, 2, 5, ds.layer.MAX_T] {
+        // Neighbours share experts, others too, so both ways to find the vectors of an expert are taken.
+        let x: Vec<u16> = []
+        let chosen: Vec<u16> = []
+        let weights: Vec<f32> = []
+        let s = rows + 1
+        for i in 0..rows*n { s = next(s); x.push(ds.num.bf(made_up(s))) }
+        for t in 0..rows {
+            s = next(s)
+            for k in 0..ds.TOP { chosen.push(((s % 7*(t % 3) + k) % m.hp.experts).to_u16()); weights.push(0.1*(k + 1).to_f32()) }
+        }
+        for fixed in [false, true] {
+            let tree = experts.Tree.parse(cpus, lanes, fixed, false)
+            let team = std.sync.Barrier.new(lanes)
+            let scratch = experts.scratch(4, n, m.hp.ff)
+            let out = [std.sync.Atomic.new<u16>(0) for i in 0..rows*n]
+            let made = std.tasks.par_map(ids.view_of(), |id: u64| -> u64 {
+                let own = experts.Local.new(ds.layer.MAX_T, n, m.hp.ff)
+                let timing = experts.Phases.off()
+                let before: u64 = 0
+                for round in 0..6 {
+                    if round == 1 { before = std.perf.heap_allocs() }
+                    experts.run_with(mut own, tree, mut timing, pk.data, pk.base, x, chosen, weights, n, m.hp.ff, id, team, scratch, out)
+                    let _ = team.wait()
+                }
+                std.perf.heap_allocs() - before
+            })
+            let bytes = std.bytes.Bytes.new()
+            for i in 0..out.len() { bytes.push_u16_le(out[i].load(.Relaxed)) }
+            let sum: u64 = 0
+            for v in made { sum += v }
+            if sum > 0 { good = false }
+            std.sys.Stdio.write_out("experts lanes=$lanes tokens=$rows ${if fixed { "fixed" } else { "dynamic" }} hash=${std.hash.xxh64(bytes.view_of(), 0)} allocations=$sum in 5 calls of all lanes\n")?
+        }
+    }
+    good
+}
+
+/// One pass of all layers of m at position pos: rows scored in each layer, and hashes of choices and streams.
+priv fn pass(m: ds.Model, sh: ds.layer.Shared, lanes: u64, pos: u64, nt: u64) -> (Vec<u64>, Vec<u64>) needs { std.tasks.Tasks } {
+    let ids = [i for i in 0..lanes]
+    let nothing: Vec<u8> = []
+    let count = m.last - m.first
+    let all = std.tasks.par_map(ids.view_of(), |id: u64| -> (Vec<u64>, Vec<u64>) {
+        let ln = ds.layer.Lane.new(m, sh, id, ds.dump.Probe.off())
+        let scored: Vec<u64> = []
+        let hashes: Vec<u64> = []
+        let s: u64 = 7
+        for i in 0..ln.x.len() { s = next(s); ln.x[i] = made_up(s) }
+        for i in 0..ln.pre.len() { ln.pre[i] = 0.25 }
+        ln.has_pre = true
+        for li in 0..count {
+            let before = ln.scored
+            ds.layer.layer(m, li, sh, mut ln, nothing, pos, nt)
+            scored.push(ln.scored - before)
+            let bytes = std.bytes.Bytes.new()
+            for i in 0..nt*m.hp.idx_top { bytes.push_u64_le(ln.sel[i].to_u64()) }
+            hashes.push(std.hash.xxh64(bytes.view_of(), 0))
+            bytes = std.bytes.Bytes.new()
+            for i in 0..nt*ds.HC*m.hp.n { bytes.push_u32_le(ln.x[i].to_bits()) }
+            hashes.push(std.hash.xxh64(bytes.view_of(), 0))
+        }
+        (scored, hashes)
+    })
+    let sums = all[0].0.clone()
+    let hashes = all[0].1.clone()
+    for lane in 1..lanes {
+        let (more, same) = all[lane]
+        for i in 0..count { sums[i] += more[i] }
+        for i in 0..hashes.len() { assert hashes[i] == same[i] }
+    }
+    (sums, hashes)
+}
+
+priv fn rows_of(m: ds.Model, pos: u64, lanes: u64) -> bool needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let sh = ds.layer.Shared.new(m, lanes, pos + ds.layer.MAX_T + 1, 0)
+    let s: u64 = 1
+    for i in 0..sh.comp.len() { s = next(s); sh.comp[i].store(ds.num.half(made_up(s)), .Relaxed) }
+    for i in 0..sh.raw.len() { s = next(s); sh.raw[i].store(ds.num.half(made_up(s)), .Relaxed) }
+    let good = true
+    for nt in [1u64, 3, ds.layer.MAX_T] {
+        sh.all_scores = true
+        let (full, want) = pass(m, sh, lanes, pos, nt)
+        sh.all_scores = false
+        let (few, got) = pass(m, sh, lanes, pos, nt)
+        for li in 0..few.len() {
+            let same = want[2*li] == got[2*li] && want[2*li + 1] == got[2*li + 1]
+            if !same { good = false }
+            if m.layers[li].ratio == 0 || m.layers[li].topk_src != (m.first + li).to_i64() { continue }
+            std.sys.Stdio.write_out("rows layer=${m.first + li} lanes=$lanes tokens=$nt scored: all=${full[li]} candidates=${few[li]} choice=${got[2*li]} streams=${got[2*li + 1]} ${if same { "same" } else { "DIFFERENT" }}\n")?
+        }
+    }
+    good
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let usage = "usage: hot experts MODEL LANES | hot rows MODEL POSITION LANES"
+        if args.len() < 3 { std.sys.Stdio.eprintln(usage); return 2 }
+        let rows = args[0] == "rows" && args.len() == 4
+        if !rows && !(args[0] == "experts" && args.len() == 3) { std.sys.Stdio.eprintln(usage); return 2 }
+        let lanes = std.num.parse_u64(args[args.len() - 1]) ?? 0
+        if lanes == 0 || lanes > std.tasks.Tasks.width() { std.sys.Stdio.eprintln("LANES: 1 to BLOOD_THREADS"); return 2 }
+        let m = try { open(args[1], 0, if rows { 0 } else { 1 })? } catch {
+            ds.BadModel { what } => { std.sys.Stdio.eprintln("bad model: $what"); return 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read model"); return 1 },
+        }
+        let good = if rows { rows_of(m, std.num.parse_u64(args[2]) ?? 0, lanes)? } else { experts_of(m, lanes)? }
+        if good { 0 } else { 1 }
+    }
+}

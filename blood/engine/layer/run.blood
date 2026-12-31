@@ -1,0 +1,356 @@
+namespace ds.run;
+
+// layer libm VECTORS: checks the ported math routines against values written by
+// `ds1214_dump --libm VECTORS` on the same machine.
+priv fn libm(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let v = std.sys.Fs.read(path)?
+    let names = ["expf", "sinf", "cosf", "logf", "powf", "float(log1p)"]
+    let total = [0u64; 6]
+    let bad = [0u64; 6]
+    let shown: u64 = 0
+    for i in 0..(v.len() / 16) {
+        let f = std.bytes.load_u32_le(v, 16*i).to_u64()
+        let xb = std.bytes.load_u32_le(v, 16*i + 4)
+        let x = std.f32.from_bits(xb)
+        let y = std.f32.from_bits(std.bytes.load_u32_le(v, 16*i + 8))
+        let want = std.bytes.load_u32_le(v, 16*i + 12)
+        let got = if f == 0 { ds.libm.expf(x) } else if f == 1 { ds.libm.sinf(x) } else if f == 2 { ds.libm.cosf(x) }
+            else if f == 3 { ds.libm.logf(x) } else if f == 4 { ds.libm.powf(x, y) }
+            else { ds.libm.log1p(x.to_f64()).to_f32() }
+        total[f] += 1
+        let nan = (want & 0x7fffffff) > 0x7f800000 && (got.to_bits() & 0x7fffffff) > 0x7f800000
+        if got.to_bits() != want && !nan {
+            bad[f] += 1
+            if shown < 8 {
+                shown += 1
+                std.sys.Stdio.write_out("  ${names[f]}(bits $xb = $x, $y): got ${got.to_bits()} want $want\n")?
+            }
+        }
+    }
+    let fails: u64 = 0
+    for f in 0..6 {
+        std.sys.Stdio.write_out("${names[f]}: ${total[f] - bad[f]} of ${total[f]} identical\n")?
+        fails += bad[f]
+    }
+    if fails == 0 { 0 } else { 1 }
+}
+
+priv struct Report { lines: Vec<str>, checked: u64, bad: u64, values: u64, worst: f32, meets: u64, made: Vec<u64>, digests: Vec<u64> }
+
+// A range of layers with everything it needs to run, as a relay stage has it.
+priv struct Part { m: ds.Model, sh: ds.layer.Shared, into: ds.hop.Plan }
+
+pub fn peak_kb() -> u64 needs { std.sys.Fs } {
+    let text: [u8] = std.sys.Fs.read("/proc/self/status") ?? []
+    let want: [u8] = "VmHWM:"
+    for i in 0..text.len() {
+        if i + want.len() >= text.len() { break }
+        let same = true
+        for j in 0..want.len() { if text[i + j] != want[j] { same = false; break } }
+        if !same { continue }
+        let v: u64 = 0
+        for k in (i + want.len())..text.len() {
+            if text[k] == 10 { break }
+            if text[k] >= 48 && text[k] <= 57 { v = 10*v + (text[k] - 48).to_u64() }
+        }
+        return v
+    }
+    0
+}
+
+// The whole chain in one process: embedding, layers [0, upto), output head. The prompt goes
+// through in batches of at most MAX_T tokens, then one token per step, each chosen greedily.
+// With a dump directory every step is compared with decodeN.bin of the reference; with fewer
+// layers than the model has there is no head and only the prompt runs. cuts splits the layers
+// into parts that share nothing: between them the state goes through its byte form, as
+// between the machines of a relay.
+priv fn chain(model: str, dir: str, length: u64, steps0: u64, offset: u64, upto: u64, batch0: u64, cuts: [u64]) -> u8
+        needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let probed = dir != ""
+    let lanes = std.tasks.Tasks.width()
+    let parts: Vec<Part> = []
+    let owned: u64 = 0
+    let held: u64 = 0
+    for i in 0..(cuts.len() + 1) {
+        let first = if i == 0 { 0u64 } else { cuts[i - 1] }
+        let last = if i == cuts.len() { upto } else { cuts[i] }
+        let want = ds.Want { weights: true, embd: i == 0, head_out: i == cuts.len(), raw: probed }
+        let m = try { ds.Model.open(model, first, last, want)? } catch {
+            ds.BadModel { what } => { std.sys.Stdio.eprintln("bad model: $what"); return 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read model"); return 1 },
+        }
+        owned += m.owned
+        held += m.held
+        let sh = ds.layer.Shared.new(m, lanes, length + steps0 + 1, 0)
+        sh.all_scores = probed
+        let into = ds.hop.Plan.new(m, first)
+        parts.push(Part { m, sh, into })
+    }
+    let loaded = peak_kb()
+    let whole = parts[cuts.len()].m.last == parts[0].m.hp.layers
+    let steps = if whole { steps0 } else { 1 }
+    let dumps: Vec<Vec<u8>> = []
+    let batch = if batch0 == 0 || batch0 > ds.layer.MAX_T { ds.layer.MAX_T } else { batch0 }
+    if probed && length > batch && batch0 == 0 { std.sys.Stdio.eprintln("a dump of this prompt needs BATCH"); return 2 }
+    // The reference writes one dump per decode call: one per prompt batch, then one per token.
+    let files = (length + batch - 1)/batch + steps - 1
+    // Of a long prompt there may be files for the last calls only.
+    let compared: u64 = 0
+    if probed {
+        for s in 0..files {
+            let d: Vec<u8> = std.sys.Fs.read("$dir/decode$s.bin") ?? []
+            if d.len() > 0 { compared += 1 }
+            else if compared > 0 || s + 1 == files { std.sys.Stdio.eprintln("no dump of call $s"); return 1 }
+            dumps.push(d)
+        }
+    }
+    let nothing: Vec<u8> = []
+    let prompt = [(((i + offset)*7919 + 13) % 1024) for i in 0..length]
+    let ids = [i for i in 0..lanes]
+    let reports = std.tasks.par_map(ids.view_of(), |id: u64| -> Report {
+        let lns: Vec<ds.layer.Lane> = []
+        for i in 0..parts.len() { lns.push(ds.layer.Lane.new(parts[i].m, parts[i].sh, id, ds.dump.Probe.off())) }
+        let toks: Vec<u64> = [prompt[i] for i in 0..length]
+        let rep = Report { lines: [], checked: 0, bad: 0, values: 0, worst: 0.0, meets: 0, made: [], digests: [] }
+        let pos: u64 = 0
+        let file: u64 = 0
+        for s in 0..steps {
+            let next: u64 = 0
+            while pos < toks.len() {
+                let nt = std.num.min(batch, toks.len() - pos)
+                let use_dump = probed && id == 0 && dumps[file].len() > 0
+                let dump: [u8] = if use_dump { dumps[file] } else { nothing }
+                let state = std.bytes.Bytes.new()
+                for i in 0..parts.len() {
+                    let m = parts[i].m
+                    if use_dump { lns[i].pr = ds.dump.Probe.index(dump) }
+                    if i == 0 { ds.layer.embed(m, mut lns[i], toks, pos, nt) }
+                    else { ds.hop.decode(parts[i].into, parts[i].sh, mut lns[i], state.view_of(), 0, 0, pos, nt) }
+                    let rows = ds.layer.engram_rows(m, toks, pos, nt) ?? std.bytes.Bytes.new()
+                    ds.layer.engram_front(m, parts[i].sh, mut lns[i], dump, toks, pos, nt, rows.view_of())
+                    for li in 0..(m.last - m.first) {
+                        ds.layer.layer(m, li, parts[i].sh, mut lns[i], dump, pos, nt)
+                    }
+                    if i + 1 < parts.len() { state = ds.hop.encode(parts[i + 1].into, parts[i].sh, lns[i], toks, 0, 0, pos, nt) }
+                    else if whole && pos + nt == toks.len() {
+                        next = ds.layer.head(m, parts[i].sh, mut lns[i], dump, nt - 1)
+                        if id == 0 { rep.digests.push(ds.layer.digest(m, parts[i].sh, lns[i], nt - 1)) }
+                    }
+                    if use_dump {
+                        for line in lns[i].pr.lines { rep.lines.push("call $file: $line") }
+                        rep.checked += lns[i].pr.checked
+                        rep.bad += lns[i].pr.bad
+                        rep.values += lns[i].pr.values
+                        if lns[i].pr.worst > rep.worst { rep.worst = lns[i].pr.worst }
+                        lns[i].pr = ds.dump.Probe.off()
+                    }
+                }
+                pos += nt
+                file += 1
+            }
+            if whole { toks.push(next); rep.made.push(next) }
+        }
+        for ln in lns { rep.meets += ln.meets }
+        rep
+    })
+    let r = reports[0]
+    for lane in 1..lanes {
+        for i in 0..r.made.len() { if reports[lane].made[i] != r.made[i] { std.sys.Stdio.eprintln("lanes disagree"); return 1 } }
+    }
+    for line in r.lines { std.sys.Stdio.write_out("$line\n")? }
+    if whole {
+        let text = "prompt:"
+        for t in prompt { text = "$text $t" }
+        std.sys.Stdio.write_out("$text\n")?
+        text = "tokens:"
+        for t in r.made { text = "$text $t" }
+        std.sys.Stdio.write_out("$text\n")?
+        text = "values:"
+        for v in r.digests { text = "$text $v" }
+        std.sys.Stdio.write_out("$text\n")?
+    }
+    std.sys.Stdio.eprintln("tensors ${owned/1024} KB, in memory ${held/1024} KB, peak memory ${loaded} KB after loading, ${peak_kb()} KB at the end")
+    if probed {
+        std.sys.Stdio.write_out("lanes $lanes: ${r.checked - r.bad} of ${r.checked} nodes identical (${r.values} values), largest difference ${r.worst}, ${r.meets} meetings, $compared of $files calls compared\n")?
+    }
+    if r.bad == 0 { 0 } else { 1 }
+}
+
+// The time each layer takes at position pos, for one token and for a batch, without running the pos
+// tokens before: compressed rows, window and streams are made-up numbers. The hash is over what the
+// last layer leaves, so that two builds can be compared in values as well.
+priv fn cost(model: str, first: u64, last: u64, pos: u64, rounds: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let m = try { ds.Model.open(model, first, last, ds.Want { weights: true, embd: false, head_out: false, raw: false })? } catch {
+        ds.BadModel { what } => { std.sys.Stdio.eprintln("bad model: $what"); return 1 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read model"); return 1 },
+    }
+    let lanes = std.tasks.Tasks.width()
+    let sh = ds.layer.Shared.new(m, lanes, pos + ds.layer.MAX_T + 1, 0)
+    let seed: u64 = 1
+    for i in 0..sh.comp.len() { seed = (seed*48271) % 2147483647; sh.comp[i].store(ds.num.half(made_up(seed)), .Relaxed) }
+    for i in 0..sh.raw.len() { seed = (seed*48271) % 2147483647; sh.raw[i].store(ds.num.half(made_up(seed)), .Relaxed) }
+    let nothing: Vec<u8> = []
+    let ids = [i for i in 0..lanes]
+    for nt in [1u64, ds.layer.MAX_T] {
+        let took = std.tasks.par_map(ids.view_of(), |id: u64| -> Vec<u64> {
+            let ln = ds.layer.Lane.new(m, sh, id, ds.dump.Probe.off())
+            let ns = Vec.filled<u64>(last - first + 1, 0)
+            for round in 0..rounds {
+                let s: u64 = 7
+                for i in 0..ln.x.len() { s = (s*48271) % 2147483647; ln.x[i] = made_up(s) }
+                for i in 0..ln.pre.len() { ln.pre[i] = 0.25 }
+                ln.has_pre = true
+                for li in 0..(last - first) {
+                    let t0 = std.perf.now_ns()
+                    ds.layer.layer(m, li, sh, mut ln, nothing, pos, nt)
+                    ns[li] += std.perf.now_ns() - t0
+                }
+            }
+            let bytes = std.bytes.Bytes.new()
+            for i in 0..(nt*ds.HC*m.hp.n) { bytes.push_u32_le(ln.x[i].to_bits()) }
+            ns[last - first] = std.hash.xxh64(bytes.view_of(), 0)
+            ns
+        })
+        let text = "position $pos, $nt tokens at once, us per token by layer:"
+        let sum: u64 = 0
+        for l in first..last {
+            let us = took[0][l - first]/(1000*rounds*nt)
+            sum += took[0][l - first]
+            text = "$text $l:$us"
+        }
+        std.sys.Stdio.write_out("$text; all ${sum/(1000*rounds*nt)}; hash ${took[0][last - first]}\n")?
+    }
+    0
+}
+
+// Prompts through ds.layer.prefill against the same prompt in batches of MAX_T: a digest of all keys, compressed rows,
+// compressor inputs and streams, then the tokens that follow and their logits. ROUNDS alternate over the step sizes, and
+// step 0 is the batches of layer_of.
+priv fn prefill(model: str, length: u64, steps: u64, rounds: u64, sizes: [u64], move m: ds.Model) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !ds.layer.Prefill.fits(m) || length == 0 || steps == 0 { return 2 }
+    let lanes = std.tasks.Tasks.width()
+    let ids = [i for i in 0..lanes]
+    let nothing: Vec<u8> = []
+    let wrong = false
+    let first = ""
+    for round in 0..rounds {
+        for size in sizes {
+            let sh = ds.layer.Shared.new(m, lanes, length + steps + 1, 0)
+            let p = ds.layer.Prefill.new(m, lanes, std.num.max(std.num.min(size, length), 1u64), 0, 0)
+            let made = std.tasks.par_map(ids.view_of(), |id: u64| -> Vec<u64> {
+                let ln = ds.layer.Lane.new(m, sh, id, ds.dump.Probe.off())
+                let pl = ds.layer.PrefillLane.new(m, sh, p)
+                let toks: Vec<u64> = [((i*7919 + 13) % 1024) for i in 0..length]
+                let out: Vec<u64> = [0]
+                ds.layer.wait_all(sh, mut ln)
+                let t0 = std.perf.now_ns()
+                let pos: u64 = 0
+                let last: u64 = 0
+                for s in 0..steps {
+                    while pos < toks.len() {
+                        let left = toks.len() - pos
+                        let nt = std.num.min(left, if s > 0 || size == 0 { ds.layer.MAX_T } else { size })
+                        if s == 0 && size > 0 {
+                            if !ds.layer.prefill(m, sh, p, mut pl, mut ln, toks, 0, pos, nt, 0) { out.push(1) }
+                            last = 0
+                        } else {
+                            ds.layer.embed(m, mut ln, toks, pos, nt)
+                            let rows = ds.layer.engram_rows(m, toks, pos, nt) ?? std.bytes.Bytes.new()
+                            ds.layer.engram_front(m, sh, mut ln, nothing, toks, pos, nt, rows.view_of())
+                            for li in 0..m.layers.len() { ds.layer.layer(m, li, sh, mut ln, nothing, pos, nt) }
+                            last = nt - 1
+                        }
+                        pos += nt
+                    }
+                    if s == 0 { out[0] = std.perf.now_ns() - t0; out.push(ds.layer.state_digest(m, sh, ln, last)) }
+                    let next = ds.layer.head(m, sh, mut ln, nothing, last)
+                    out.push(next)
+                    if id == 0 { out.push(ds.layer.digest(m, sh, ln, last)) } else { out.push(0) }
+                    toks.push(next)
+                }
+                for v in pl.spent { out.push(v) }
+                out
+            })
+            let text = ""
+            let parts = ds.layer.PARTS
+            let end = made[0].len() - parts.len()
+            for v in made[0][1..end] { text = "$text $v" }
+            if first == "" { first = text.clone() }
+            let same = text == first
+            if !same { wrong = true }
+            let us = made[0][0]/1000
+            let what = if size == 0 { "batches of ${ds.layer.MAX_T}" } else { "steps of $size" }
+            std.sys.Stdio.write_out("round $round, $length tokens, $lanes lanes, $what: $us us, ${length*1000000/std.num.max(us, 1u64)} tok/s, state and $steps tokens ${if same { "identical" } else { "DIFFERENT" }}\n")?
+            if size > 0 {
+                let line = "    lane us per token and layer:"
+                for k in 0..parts.len() {
+                    let sum: u64 = 0
+                    for a in made { sum += a[end + k] }
+                    line = "$line ${parts[k]} ${sum/(10*length*m.layers.len())}"
+                }
+                std.sys.Stdio.write_out("$line (x100)\n")?
+            }
+            if round == 0 && size == sizes[0] { std.sys.Stdio.write_out("state, then tokens and logits:$text\n")? }
+        }
+    }
+    if wrong { 1 } else { 0 }
+}
+
+priv fn made_up(seed: u64) -> f32 { seed.to_f32()/1073741824.0 - 1.0 }
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ds.pin.Placement } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "libm" { return libm(args[1])? }
+        if args.len() == 2 && args[0] == "last-words" { return ds.words.main(args[1]) }
+        if args.len() >= 1 && args[0] == "eval" { return ds.eval.main(args[1..args.len()])? }
+        if args.len() >= 1 && args[0] == "relay" { return ds.relay.main(args[1..args.len()])? }
+        if args.len() >= 3 && args.len() <= 10 && args[0] == "plan" { return ds.plan.main(args[1..args.len()])? }
+        // layer prefill MODEL PROMPT_LENGTH TOKENS [ROUNDS [STEP,STEP.. [EXPERTS [DENSE [f32|bf16 [4]]]]]]: step 0 is the batches of
+        // MAX_T before prefill.blood, and a last 4 packs the Engram matrix to 4 bits.
+        if args.len() >= 4 && args.len() <= 10 && args[0] == "prefill" {
+            let sizes = [(std.num.parse_u64(s) ?? 0) for s in (if args.len() > 5 { args[5] } else { "0,32,128,512,2048" }).split(",")]
+            let experts_as = if args.len() > 6 { args[6] } else { "exact" }
+            let dense = ds.dense_choice(if args.len() > 7 { args[7] } else { "exact" })
+            if dense == 0xffffffffu32 { std.sys.Stdio.eprintln("bad DENSE"); return 2 }
+            if args.len() > 8 && args[8] == "bf16" { dense = ds.dense_mode(args[1], dense) | ds.MIX_BF }
+            if args.len() > 9 && args[9] == "4" { dense = ds.dense_mode(args[1], dense) | ds.ENGRAM_4 }
+            let m = try { ds.Model.configured(args[1], 0, 0, ds.Want { weights: true, embd: true, head_out: true, raw: false }, false, ds.quick.FULL, experts_as, dense)? } catch {
+                ds.BadModel { what } => { std.sys.Stdio.eprintln("bad model: $what"); return 1 },
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read model"); return 1 },
+            }
+            return prefill(args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 0, if args.len() > 4 { std.num.parse_u64(args[4]) ?? 1 } else { 1 }, sizes, move m)?
+        }
+        // layer prefill-experts TOKENS [ROUNDS [STEP,STEP.. [EXPERTS]]]: one layer of made-up experts of the real size
+        if args.len() >= 2 && args.len() <= 5 && args[0] == "prefill-experts" {
+            let sizes = [(std.num.parse_u64(s) ?? 0) for s in (if args.len() > 3 { args[3] } else { "0,32,128,512,2048" }).split(",")]
+            let mode = ds.load.pick(if args.len() > 4 { args[4] } else { "fast,routed3" }) catch { ds.BadModel { what } => { std.sys.Stdio.eprintln(what); return 2 } }
+            return ds.layer.experts_bench(5120, 2304, std.num.parse_u64(args[1]) ?? 0, if args.len() > 2 { std.num.parse_u64(args[2]) ?? 1 } else { 1 }, sizes, mode)?
+        }
+        // layer cost MODEL FIRST-END POSITION [ROUNDS]
+        if args.len() >= 4 && args.len() <= 5 && args[0] == "cost" {
+            let range = [(std.num.parse_u64(s) ?? 0) for s in args[2].split("-")]
+            if range.len() == 2 && range[0] < range[1] {
+                return cost(args[1], range[0], range[1], std.num.parse_u64(args[3]) ?? 0, if args.len() > 4 { std.num.parse_u64(args[4]) ?? 1 } else { 4 })?
+            }
+        }
+        // layer check MODEL DUMP_DIR PROMPT_LENGTH LAYERS: the prompt through the first LAYERS layers.
+        if args.len() == 5 && args[0] == "check" {
+            return chain(args[1], args[2], std.num.parse_u64(args[3]) ?? 0, 1, 0, std.num.parse_u64(args[4]) ?? 0, 0, [])?
+        }
+        // layer gen MODEL PROMPT_LENGTH STEPS [PROMPT_OFFSET [DUMP_DIR|- [BATCH [CUTS]]]]: greedy tokens of the
+        // whole model. The prompt goes in as batches of at most BATCH tokens (default and limit MAX_T).
+        // CUTS, like 3,7, are the first layers of the second and later parts.
+        if args.len() >= 4 && args.len() <= 8 && args[0] == "gen" {
+            let offset = if args.len() > 4 { std.num.parse_u64(args[4]) ?? 0 } else { 0 }
+            let dir = if args.len() > 5 && args[5] != "-" { args[5] } else { "" }
+            let batch = if args.len() > 6 { std.num.parse_u64(args[6]) ?? 0 } else { 0 }
+            let cuts: Vec<u64> = []
+            if args.len() > 7 { for c in args[7].split(",") { cuts.push(std.num.parse_u64(c) ?? 0) } }
+            return chain(args[1], dir, std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 0, offset, 0, batch, cuts)?
+        }
+        std.sys.Stdio.eprintln("usage: layer gen MODEL PROMPT_LENGTH STEPS [OFFSET [DUMP_DIR|- [BATCH [CUTS]]]]\n       layer check MODEL DUMP_DIR PROMPT_LENGTH LAYERS\n       layer cost MODEL FIRST-END POSITION [ROUNDS]\n       layer prefill MODEL PROMPT_LENGTH TOKENS [ROUNDS [STEP,STEP.. [EXPERTS [DENSE [f32|bf16 [4]]]]]]\n       layer prefill-experts TOKENS [ROUNDS [STEP,STEP.. [EXPERTS]]]\n       layer libm VECTORS\n${ds.eval.USAGE}\n${ds.plan.USAGE}\n${ds.relay.USAGE}")
+        return 2
+    }
+    0
+}

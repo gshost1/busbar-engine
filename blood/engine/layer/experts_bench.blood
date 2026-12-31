@@ -1,0 +1,132 @@
+namespace ds.layer;
+
+// The experts of one layer alone, at the size of the real model: batches of 32 tokens through run_with, as before
+// prefill.blood, against steps of any length through experts.Many. All 384 experts would take 5.5 GB, so the made-up
+// weights are those of KEPT experts and the others share their memory. That is still far more than the caches hold.
+
+priv const KEPT: u64 = 64
+priv const DISTINCT: u64 = 4
+
+priv fn next_random(mut seed: u64) -> u64 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    seed
+}
+
+pub fn experts_bench(h: u64, m: u64, total: u64, rounds: u64, sizes: [u64], mode: [u64; 4]) -> u8
+        needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if mode[0] != experts.BITS3 || h % 32 != 0 || m % 32 != 0 || total == 0 { return 2 }
+    let to = experts.fast_size(mode[0], m, h)
+    let back = experts.fast_size(mode[0], h, m)
+    let gate = experts.fast_size(mode[1], m, h)
+    let down = experts.fast_size(mode[1], h, m)
+    let step = 2*to + back
+    let pad = ds.moe.PAD
+    let data = Vec.filled<u8>(pad + KEPT*step + 2*gate + down, 0)
+    std.tasks.par_for_chunks_mut(mut data[pad..(pad + DISTINCT*step)], step, |e: u64, mut out: [u8]| -> () {
+        let seed = 88172645463325252u64 + e*7919
+        for s in 0..3 {
+            let rows = if s == 1 { h } else { m }
+            let cols = h*m/rows
+            let blocks = cols/32
+            let file = Vec.filled<u8>(rows/16*272*blocks, 0)
+            for strip in 0..(rows/16) {
+                for i in 0..272*blocks {
+                    let v = next_random(mut seed)
+                    file[strip*272*blocks + i] = if i < 256*blocks { (v & 255).to_u8() } else { (116 + (v & 3)).to_u8() }
+                }
+            }
+            let at = [0u64, to, to + back][s]
+            experts.fast_pack3(file, rows, cols, mut out[at..(at + (if s == 1 { back } else { to }))])
+        }
+    })
+    for i in (pad + DISTINCT*step)..(pad + KEPT*step) { data[i] = data[i - DISTINCT*step] }
+    // One strip of the shared expert, over and over.
+    let seed = 1234567u64
+    for s in 0..3 {
+        let rows = if s == 1 { h } else { m }
+        let cols = h*m/rows
+        let raw = Vec.filled<u8>(32*cols, 0)
+        for i in 0..16*cols { std.bytes.store_u16_le_slice(mut raw, 2*i, ds.num.bf(small(mut seed)*0.02)) }
+        let size = experts.fast_size(mode[1], 16, cols)
+        let strip = Vec.filled<u8>(size, 0)
+        if !experts.fast_pack(raw, mode[1], cols, mut strip) { return 2 }
+        let at = pad + KEPT*step + [0u64, gate, gate + down][s]
+        for r in 0..(rows/16) { for i in 0..size { data[at + r*size + i] = strip[i] } }
+    }
+    let base = [pad + (if e == 384 { KEPT } else { e % KEPT })*step for e in 0..385]
+    for v in mode { base.push(v) }
+
+    let x = Vec.filled<u16>(total*h, 0)
+    for i in 0..total*h { x[i] = ds.num.bf(small(mut seed)) }
+    let ids = Vec.filled<u16>(total*6, 0)
+    let weights = Vec.filled<f32>(total*6, 0.0)
+    for t in 0..total {
+        for i in 0..6 {
+            let id = (next_random(mut seed) >> 20) % 384
+            let j: u64 = 0
+            while j < i { if ids[6*t + j].to_u64() == id { id = (id + 1) % 384; j = 0 } else { j += 1 } }
+            ids[6*t + i] = id.to_u16()
+            weights[6*t + i] = 0.4 - 0.05*i.to_f32()
+        }
+    }
+    let lanes = std.tasks.Tasks.width()
+    let team = std.sync.Barrier.new(lanes)
+    let scratch = experts.scratch(MAX_T, h, m)
+    let out = [std.sync.Atomic.new<u16>(0) for i in 0..total*h]
+    let order = [i for i in 0..lanes]
+    let first: u64 = 0
+    let wrong = false
+    for round in 0..rounds {
+        for size in sizes {
+            let cap = if size == 0 { 32u64 } else { std.num.min(size, total) }
+            let many = experts.Many.new(cap, h, m)
+            let times = std.tasks.par_map(order.view_of(), |lane: u64| -> u64 {
+                let own = experts.ManyLocal.new(cap, h, m)
+                let local = experts.Local.new(MAX_T, h, m)
+                let timing = experts.Phases.off()
+                let tree = experts.Tree.none()
+                let _ = team.wait()
+                let t0 = std.perf.now_ns()
+                let at: u64 = 0
+                while at < total {
+                    let nt = std.num.min(total - at, cap)
+                    if size == 0 {
+                        experts.run_with(mut local, tree, mut timing, data, base, x[(at*h)..((at + nt)*h)], ids[(at*6)..((at + nt)*6)],
+                                         weights[(at*6)..((at + nt)*6)], h, m, lane, team, scratch, out[(at*h)..((at + nt)*h)])
+                        let _ = team.wait()
+                    } else {
+                        if lane == 0 { many.rewind() }
+                        for t in (nt*lane/lanes)..(nt*(lane + 1)/lanes) {
+                            let p = at + t
+                            many.put(mut own, t, x[(p*h)..((p + 1)*h)], ids[(6*p)..(6*p + 6)], weights[(6*p)..(6*p + 6)])
+                        }
+                        let _ = team.wait()
+                        many.up(mut own, data, base, nt, lanes)
+                        let _ = team.wait()
+                        many.down(mut own, data, base, nt, lane, lanes)
+                        let _ = team.wait()
+                        for t in (nt*lane/lanes)..(nt*(lane + 1)/lanes) {
+                            for i in 0..h { out[(at + t)*h + i].store(many.out[t*h + i].load(.Relaxed), .Relaxed) }
+                        }
+                        let _ = team.wait()
+                    }
+                    at += nt
+                }
+                std.perf.now_ns() - t0
+            })
+            let bytes = std.bytes.Bytes.with_capacity(2*total*h)
+            for i in 0..total*h { bytes.push_u16_le(out[i].load(.Relaxed)) }
+            let sum = std.hash.xxh64(bytes.view_of(), 0)
+            if first == 0 { first = sum }
+            if sum != first { wrong = true }
+            let us = times[0]/1000
+            let what = if size == 0 { "batches of 32" } else { "steps of $size" }
+            std.sys.Stdio.write_out("round $round, $total tokens, $lanes lanes, $what: ${us/total} us/token, ${7*3*h*m*total/std.num.max(us, 1u64)/1000} GMAC/s, output ${if sum == first { "identical" } else { "DIFFERENT" }}\n")?
+        }
+    }
+    if wrong { 1 } else { 0 }
+}
+
+priv fn small(mut seed: u64) -> f32 { ((next_random(mut seed) >> 24) % 65536).to_f32()/32768.0 - 1.0 }

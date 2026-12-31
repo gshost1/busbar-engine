@@ -1,0 +1,386 @@
+namespace ds.moe;
+
+// The expert half of a layer around experts.forward: the router, the weights in the layout
+// that kernel reads, and a plain scalar version straight from the GGUF layout, which the check
+// mode runs beside the kernel.
+
+pub const EXPERTS: u64 = 384
+
+priv const DOUBLED: [i32; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]
+
+@inline(always)
+priv fn e8m0(b: u8) -> f32 {
+    std.f32.from_bits(if b == 255 { 0x7fc00000 } else if b == 0 { 0x00400000 } else { b.to_u32() << 23 })
+}
+
+/// An E4M3 code in units of 2^-9. Not for the two NaN codes.
+@inline(always)
+priv fn units(code: u8) -> i32 {
+    let c = code.to_u32()
+    let e = (c >> 3) & 15
+    let mant = (c & 7).to_i32()
+    let v = if e == 0 { mant } else { (8 + mant) << (e - 1).to_i32() }
+    if c >= 128 { -v } else { v }
+}
+
+@inline(always)
+priv fn round_shift(v: u32, shift: u32) -> u32 {
+    let q = v >> shift
+    let rest = v & ((1u32 << shift) - 1)
+    let half = 1u32 << (shift - 1)
+    if rest > half || (rest == half && (q & 1) == 1) { q + 1 } else { q }
+}
+
+/// Nearest even; saturates at 448.
+priv fn e4m3_encode(x: f32) -> u8 {
+    let bits = x.to_bits()
+    let mag = bits & 0x7fffffff
+    let sign = (bits >> 24) & 0x80
+    let exponent = mag >> 23
+    if mag > 0x7f800000 { return (sign | 0x7f).to_u8() }
+    if mag >= 0x43e00000 { return (sign | 0x7e).to_u8() }
+    if exponent >= 121 { return (sign | (round_shift(mag, 20) - (120u32 << 3))).to_u8() }
+    if exponent < 117 { return sign.to_u8() }
+    (sign | round_shift((mag & 0x7fffff) | 0x800000, 141 - exponent)).to_u8()
+}
+
+priv fn e4m3_value(code: u8) -> f32 {
+    let v = units(code & 0x7f).to_f32() * std.f32.from_bits(0x3b000000)   // 2^-9
+    if code >= 128 { -v } else { v }
+}
+
+/// exp as the router and SiLU of the reference compute it: a polynomial in double.
+@overflow(wrap)
+pub fn exp(x: f32) -> f32 {
+    if x != x { return x }
+    let d = x.to_f64()
+    if d < -200.0 { d = -200.0 }
+    if d > 200.0 { d = 200.0 }
+    let shifted = d * std.f64.from_bits(0x3ff71547652b82fe) + 6755399441055744.0
+    let k = shifted - 6755399441055744.0
+    let r = d - k * std.f64.from_bits(0x3fe62e42fefa39ef)
+    let p = 1.0f64 / 6227020800.0
+    for v in [479001600.0f64, 39916800.0, 3628800.0, 362880.0, 40320.0, 5040.0,
+              720.0, 120.0, 24.0, 6.0, 2.0, 1.0, 1.0] { p = p*r + 1.0/v }
+    let e = p * std.f64.from_bits((shifted.to_bits() + 1023) << 52)
+    if e >= std.f64.from_bits(0x47effffff0000000) { std.f32.from_bits(0x7f800000) } else { e.to_f32() }
+}
+
+pub fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { ds.libm.log1p(exp(x).to_f64()).to_f32() }
+}
+
+@inline(always)
+priv fn silu(x: f32) -> f32 { x / (1.0f32 + exp(-x)) }
+
+/// The six experts of one token in selection order (highest key first, lower index on a tie)
+/// and their weights.
+pub fn route(d: [u8], bias: ds.Tensor, logits: [f32], mut ids: [u16], mut w: [f32], at: u64) {
+    let score = [0.0f32; 384]
+    let key = [std.f32.from_bits(0xff800000); 6]
+    let index = [0u16; 6]
+    for i in 0..EXPERTS {
+        score[i] = std.f32.sqrt(softplus(logits[i]))
+        let cand = score[i] + ds.num.wf(d, bias.at + 4*i)
+        if !(cand > key[5]) { continue }
+        let slot: u64 = 5
+        while slot > 0 && cand > key[slot - 1] {
+            key[slot] = key[slot - 1]
+            index[slot] = index[slot - 1]
+            slot -= 1
+        }
+        key[slot] = cand
+        index[slot] = i.to_u16()
+    }
+    let sum = score[index[0].to_u64()]
+    for i in 1..6 { sum += score[index[i].to_u64()] }
+    let divisor = sum + 1e-20f32
+    for i in 0..6 {
+        ids[at + i] = index[i]
+        w[at + i] = (score[index[i].to_u64()] / divisor) * 1.5
+    }
+}
+
+// ---- weights for experts.forward ----
+
+/// The allocator hands out blocks this large 16 bytes past a page. Starting the experts 48 bytes
+/// in puts every vector on a cache line of its own, a tenth less time. Only speed depends on it.
+pub const PAD: u64 = 48
+
+pub struct Packed {
+    data: Vec<u8>
+    base: Vec<u64>   // [385] byte offsets: the routed experts by ID, then the shared one. Then the
+                     // index of the shared one, see experts.blood.
+}
+
+/// One MXFP4 matrix of GGUF (blocks of 17 bytes: scale, 16 low halves, 16 high halves) into
+/// strips of 16 rows: codes [block][4][16 rows][4], then scales [block][16].
+pub fn pack4(d: [u8], src: u64, rows: u64, cols: u64, mut out: [u8], dst: u64) {
+    let blocks = cols/32
+    assert rows%16 == 0
+    for r in 0..rows {
+        let strip = dst + r/16*272*blocks
+        for k in 0..blocks {
+            let p = src + (r*blocks + k)*17
+            out[strip + 256*blocks + k*16 + r%16] = d[p]
+            for v in 0..4 {
+                std.bytes.store_u32_le_slice(mut out, strip + k*256 + v*64 + r%16*4, std.bytes.load_u32_le(d, p+1+4*v))
+            }
+        }
+    }
+}
+
+/// 32 rows of FP8 codes into two strips of 16: [block][8][16 rows][4].
+pub fn weave8(codes: [u8], cols: u64, mut out: [u8]) {
+    assert codes.len() == 32*cols && out.len() == 32*cols
+    for r in 0..32 {
+        let line = codes[r*cols..(r+1)*cols]
+        let strip = r/16*16*cols
+        for v in 0..(cols/4) {
+            std.bytes.store_u32_le_slice(mut out, strip + v*64 + r%16*4, std.bytes.load_u32_le(line, 4*v))
+        }
+    }
+}
+
+pub fn pack8(d: [u8], src: u64, rows: u64, cols: u64, mut out: [u8], dst: u64) {
+    let codes = Vec.filled<u8>(32*cols,0)
+    let scales = Vec.filled<u8>(cols/32,0)
+    for r in 0..(rows/32) {
+        let at = dst + r*32*cols
+        assert encode_band(d,src+2*r*32*cols,cols,mut codes,mut scales,60)
+        weave8(codes,cols,mut out[at..(at+32*cols)])
+        for k in 0..scales.len() { out[dst+rows*cols+r*(cols/32)+k] = scales[k] }
+    }
+}
+
+pub fn pack(m: ds.Model, l: ds.Layer) -> Packed {
+    let d: [u8] = m.data.view_of()
+    let h = m.hp.n
+    let ff = m.hp.ff
+    assert m.hp.experts == EXPERTS && h % 32 == 0 && ff % 32 == 0
+    let gate = l.t[ds.T_EXP_GATE]
+    let down = l.t[ds.T_EXP_DOWN]
+    let up = l.t[ds.T_EXP_UP]
+    assert gate.kind == ds.MXFP4 && gate.cols == h && gate.rows == ff && down.cols == ff && down.rows == h
+    assert l.t[ds.T_SH_GATE].kind == ds.BF16
+    let sz4 = h*ff/2 + h*ff/32
+    let sz8 = h*ff + h*ff/1024
+    let one = h*ff/32*17
+    let data = Vec.filled<u8>(PAD + EXPERTS*3*sz4 + 3*sz8, 0)
+    let base: Vec<u64> = []
+    for e in 0..EXPERTS {
+        let at = PAD + e*3*sz4
+        base.push(at)
+        pack4(d, gate.at + e*one, ff, h, mut data, at)
+        pack4(d, down.at + e*one, h, ff, mut data, at + sz4)
+        pack4(d, up.at + e*one, ff, h, mut data, at + 2*sz4)
+    }
+    let at = PAD + EXPERTS*3*sz4
+    base.push(at)
+    pack8(d, l.t[ds.T_SH_GATE].at, ff, h, mut data, at)
+    pack8(d, l.t[ds.T_SH_DOWN].at, h, ff, mut data, at + sz8)
+    pack8(d, l.t[ds.T_SH_UP].at, ff, h, mut data, at + 2*sz8)
+    experts.index_shared(data, mut base, h, ff)
+    Packed { data, base }
+}
+
+// ---- scalar cross-check ----
+
+/// BF16 activations to E4M3 codes and one E8M0 scale per 32 values.
+priv fn quantize(x: [u16], n: u64, mut codes: [u8], mut scales: [u8]) {
+    for k in 0..(n/32) {
+        let peak: f32 = 0.0
+        for c in 0..32 { peak = std.f32.max(peak, std.f32.abs(ds.num.unbf(x[k*32 + c]))) }
+        let scaled = (if peak < 0.0001 { 0.0001f32 } else { peak }) * (1.0f32/448.0)
+        let bits = scaled.to_bits()
+        let byte = ((bits >> 23) + (if (bits & 0x7fffff) != 0 { 1u32 } else { 0u32 })).to_u8()
+        scales[k] = byte
+        let s = e8m0(byte)
+        for c in 0..32 {
+            let v = ds.num.unbf(x[k*32 + c]) / s
+            let cl = if v < -448.0 { -448.0f32 } else if v > 448.0 { 448.0f32 } else { v }
+            codes[k*32 + c] = e4m3_encode(cl)
+        }
+    }
+}
+
+/// Row r of a GGUF MXFP4 matrix times quantized activations.
+priv fn dot4(d: [u8], src: u64, cols: u64, r: u64, codes: [u8], scales: [u8]) -> f32 {
+    let acc: f32 = 0.0
+    let blocks = cols/32
+    for k in 0..blocks {
+        let p = src + (r*blocks + k)*17
+        let sum: i32 = 0
+        for c in 0..32 {
+            let code = if c < 16 { d[p + 1 + c] & 15 } else { d[p + 1 + c - 16] >> 4 }
+            sum += DOUBLED[code.to_u64()] * units(codes[k*32 + c])
+        }
+        let block = sum.to_f32() * std.f32.from_bits(0x3a800000)   // 2^-10
+        acc = std.f32.fma(block * e8m0(scales[k]), e8m0(d[p]), acc)
+    }
+    acc
+}
+
+/// Row r of a shared matrix (strips of weave8, then a scale per 32 by 32 block).
+priv fn dot8(w: [u8], src: u64, rows: u64, cols: u64, r: u64, codes: [u8], scales: [u8]) -> f32 {
+    let acc: f32 = 0.0
+    let blocks = cols/32
+    for k in 0..blocks {
+        let sum: i64 = 0
+        for c in 0..32 {
+            sum += units(w[src + r/16*16*cols + (k*32 + c)/4*64 + r%16*4 + c%4]).to_i64() * units(codes[k*32 + c]).to_i64()
+        }
+        let block = sum.to_f32() * std.f32.from_bits(0x36800000)   // 2^-18
+        acc = std.f32.fma(block * e8m0(scales[k]), e8m0(w[src + rows*cols + (r/32)*blocks + k]), acc)
+    }
+    acc
+}
+
+/// One token through its six experts and the shared one, one value at a time. routed is
+/// [6][h] in selection order.
+pub fn token(m: ds.Model, l: ds.Layer, pk: Packed, x: [u16], ids: [u16], w: [f32],
+             mut routed: [u16], mut shared: [u16], mut out: [u16]) {
+    let d: [u8] = m.data.view_of()
+    let h = m.hp.n
+    let ff = m.hp.ff
+    let one = h*ff/32*17
+    let sz8 = h*ff + h*ff/1024
+    let xc = Vec.filled<u8>(h, 0)
+    let xs = Vec.filled<u8>(h/32, 0)
+    let hid = Vec.filled<u16>(ff, 0)
+    let hc = Vec.filled<u8>(ff, 0)
+    let hs = Vec.filled<u8>(ff/32, 0)
+    // The fast kernels keep the shared expert in another format, so this takes the file's.
+    let own: Vec<u8> = []
+    if pk.base.len() == experts.FAST_LEN {
+        own = Vec.filled<u8>(3*sz8, 0)
+        pack8(d, l.t[ds.T_SH_GATE].at, ff, h, mut own, 0)
+        pack8(d, l.t[ds.T_SH_DOWN].at, h, ff, mut own, sz8)
+        pack8(d, l.t[ds.T_SH_UP].at, ff, h, mut own, 2*sz8)
+    }
+    let sd: [u8] = if own.len() > 0 { own } else { pk.data }
+    let sat = if own.len() > 0 { 0u64 } else { pk.base[EXPERTS] }
+    quantize(x, h, mut xc, mut xs)
+    for e in 0..7 {
+        let id = if e < 6 { ids[e].to_u64() } else { EXPERTS }
+        for r in 0..ff {
+            let g = if e < 6 { dot4(d, l.t[ds.T_EXP_GATE].at + id*one, h, r, xc, xs) }
+                    else { dot8(sd, sat, ff, h, r, xc, xs) }
+            let u = if e < 6 { dot4(d, l.t[ds.T_EXP_UP].at + id*one, h, r, xc, xs) }
+                    else { dot8(sd, sat + 2*sz8, ff, h, r, xc, xs) }
+            let gv = ds.num.unbf(ds.num.bf(g))
+            let uv = ds.num.unbf(ds.num.bf(u))
+            let gc = if gv > 10.0 { 10.0f32 } else { gv }
+            let uc = if uv > 10.0 { 10.0f32 } else if uv < -10.0 { -10.0f32 } else { uv }
+            let v = silu(gc) * uc
+            hid[r] = ds.num.bf(if e < 6 { w[e] * v } else { v })
+        }
+        quantize(hid, ff, mut hc, mut hs)
+        for r in 0..h {
+            let y = if e < 6 { dot4(d, l.t[ds.T_EXP_DOWN].at + id*one, ff, r, hc, hs) }
+                    else { dot8(sd, sat + sz8, h, ff, r, hc, hs) }
+            if e < 6 { routed[e*h + r] = ds.num.bf(y) } else { shared[r] = ds.num.bf(y) }
+        }
+    }
+    // Routed outputs are added in ascending expert ID, then the shared one.
+    let order = [0u64; 6]
+    let prev: u64 = 0
+    for step in 0..6 {
+        let best: u64 = EXPERTS
+        for j in 0..6 {
+            let c = ids[j].to_u64()
+            if c >= prev && c < best { best = c; order[step] = j }
+        }
+        prev = best + 1
+    }
+    for i in 0..h {
+        let sum: f32 = 0.0
+        for step in 0..6 { sum += ds.num.unbf(routed[order[step]*h + i]) }
+        out[i] = ds.num.bf(sum + ds.num.unbf(shared[i]))
+    }
+}
+
+// Private in-memory tensor tag. GGUF stores these as BF16. Pack only
+// projections that the converter widened from block-scaled E4M3.
+pub const PACKED8: u32 = 0xff000008
+
+/// Whether a tensor is one recover packs, by name and shape. Its values decide the rest.
+pub fn recoverable(name: str, t: ds.Tensor) -> bool {
+    if !ds.num.ZEN || t.kind != ds.BF16 || t.cols == 0 || t.cols > 8192 || t.cols%64 != 0 { return false }
+    if !(std.text.ends_with(name, "attn_q_a.weight") || std.text.ends_with(name, "attn_q_b.weight") ||
+         std.text.ends_with(name, "attn_kv.weight") || std.text.ends_with(name, "attn_output_a.weight") ||
+         std.text.ends_with(name, "attn_output_b.weight") || std.text.ends_with(name, "engram_kv.weight")) { return false }
+    t.len > 0 && t.len/2%(32*t.cols) == 0
+}
+
+/// Packs 32 rows of BF16 at d[at..] into 32*cols codes and cols/32 block scales. False when a
+/// value is not exactly representable; codes and scales are garbage then.
+pub fn pack_band(d: [u8], at: u64, cols: u64, mut codes: [u8], mut scales: [u8]) -> bool {
+    encode_band(d,at,cols,mut codes,mut scales,0)
+}
+
+// Scale is bounded below by the largest magnitude (448 is the last finite
+// E4M3 number). Increasing it cannot restore a discarded low mantissa bit.
+pub fn encode_band(d: [u8], at: u64, cols: u64, mut codes: [u8], mut scales: [u8], floor: u16) -> bool {
+    for col in 0..(cols/32) {
+        let peak: u16 = 0
+        let vmax = std.simd.i16x16.splat(0)
+        let mask = std.simd.i16x16.splat(32767)
+        for r in 0..32 {
+            let off = at+2*(r*cols+col*32)
+            vmax = std.simd.i16x16.max(vmax,std.simd.i16x16.load(d,off) & mask)
+            vmax = std.simd.i16x16.max(vmax,std.simd.i16x16.load(d,off+32) & mask)
+        }
+        for x in std.simd.i16x16.to_array(vmax) { if x.to_u16() > peak { peak = x.to_u16() } }
+        if peak >= 0x7f80 { return false }
+        let e = (peak >> 7) + (if (peak & 127) > 96 { 1u16 } else { 0u16 })
+        let sc = if e > 8+floor { e-8 } else { floor }
+        scales[col] = sc.to_u8()
+        for r in 0..32 {
+            for j in 0..32 {
+                let k = r*cols+col*32+j
+                let bits = std.bytes.load_u16_le(d,at+2*k)
+                let mag = bits & 32767
+                let sign = (bits >> 8) & 128
+                let exp = (mag >> 7) + 7
+                if mag == 0 { codes[k] = sign.to_u8() }
+                else if sc == 0 || mag < 128 {
+                    let scale = e8m0(sc.to_u8())
+                    let v = ds.num.wbf(d,at+2*k)
+                    let code = e4m3_encode(v/scale)
+                    if (e4m3_value(code)*scale).to_bits() != v.to_bits() { return false }
+                    codes[k] = code
+                } else if exp > sc {
+                    if (mag & 15) != 0 { return false }
+                    codes[k] = (sign | ((exp-sc)<<3) | ((mag >> 4)&7)).to_u8()
+                } else {
+                    if sc-exp > 2 { return false }
+                    let shift = 5 + sc-exp
+                    let m = 128 + (mag & 127)
+                    if ((m >> shift) << shift) != m { return false }
+                    codes[k] = (sign | (m >> shift)).to_u8()
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Packs a tensor that is already in data, in place of its BF16 bytes at the end of data. The
+/// loader packs while it reads instead (load.blood).
+pub fn recover(name: str, t: ds.Tensor, mut data: std.bytes.Bytes) -> ds.Tensor {
+    if !recoverable(name, t) { return t }
+    let count = t.len/2
+    let packed = Vec.filled<u8>(count + count/1024, 0)
+    let band = 32*t.cols
+    let codes = Vec.filled<u8>(band, 0)
+    let scales = Vec.filled<u8>(t.cols/32, 0)
+    for row in 0..(count/band) {
+        if !pack_band(data.view_of(), t.at + 2*row*band, t.cols, mut codes, mut scales) { return t }
+        for i in 0..band { packed[row*band + i] = codes[i] }
+        for i in 0..(t.cols/32) { packed[count + row*(t.cols/32) + i] = scales[i] }
+    }
+    data.truncate(t.at)
+    data.push_bytes(packed)
+    ds.Tensor { at: t.at, len: packed.len(), kind: PACKED8, cols: t.cols, rows: t.rows }
+}

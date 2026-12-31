@@ -1,0 +1,997 @@
+namespace ds.layer;
+
+// Prompts in long steps. layer_of gives every lane all tokens of a batch and splits the matrices by rows,
+// which suits one token: each lane reads its part of the weights once. For MAX_T tokens it reads them from
+// memory again for every batch, and each lane repeats the norms, mixes and choices of all tokens.
+//
+// A step here has hundreds or thousands of tokens of one chat, and a lane owns a stretch of them: it runs
+// their attention half alone, with whole matrices, BLOCK tokens at a time. Nothing in it needs another
+// lane except keys and compressed rows of earlier tokens, so a layer has these meetings:
+//   1. mix, norm, q_a, kv, compressor inputs            by token
+//   2. compressed rows, in layers that own them         by token
+//   3. q_b, indexer, attention, out_a, out_b, router    by token
+//   4. gate and up of the experts, 5. down              by expert, by output row (experts_many.blood)
+//
+// The kernels are those of layer_of, and none of their results depends on the tokens beside a token. What
+// a step leaves (keys, compressed rows, compressor inputs, streams) has the same bits as steps of MAX_T.
+
+pub const BLOCK: u64 = 32
+priv const SCORED: u64 = 8      // tokens the indexer scores rows for at a time
+
+/// Shared by the lanes.
+pub struct Prefill {
+    cap: u64                            // most tokens in a step
+    f: Vec<std.sync.Atomic<u32>>        // [token][fw] of meeting 1, then room floats for each lane
+    fw: u64
+    room: u64
+    keys: Vec<std.sync.Atomic<u16>>     // [token][head] window keys of the step in this layer
+    last: Vec<std.sync.Atomic<u32>>     // streams and pre weights of the last token of a step
+    many: experts.Many
+    plain: Vec<std.sync.Atomic<u16>>    // [token][n] inputs of exact experts, which take 4 tokens a call; else empty
+    tail: u64                           // most tokens at the end of a step whose states a drafter gets
+    states: Vec<std.sync.Atomic<u16>>   // [token of the tail][state_bytes/2] as in a result, or empty
+    failed: std.sync.Atomic<u64>        // a lane could not read its table rows
+}
+
+/// Of one lane, for the tokens it owns.
+pub struct PrefillLane {
+    x: Vec<f32>             // [token][stream][n]
+    pre: Vec<f32>
+    sel: Vec<i64>
+    cand: Vec<i64>
+    has_cand: bool
+    qr: Vec<u16>            // [token][rank] of meeting 1
+    mix: Vec<f32>           // [token][MIX] of the attention half, then of the expert half
+    mix_f: Vec<f32>
+    many: experts.ManyLocal
+    work: Work
+    scores: Vec<f32>        // [SCORED][row]
+    lines: Vec<ds.num.Line>     // [head][kb] queries, then sums
+    acc: Vec<ds.num.Line>
+    st: Vec<[f32; 2]>
+    spent: Vec<u64>         // ns by part, see PARTS
+    since: u64
+}
+
+/// What PrefillLane.spent counts. Meetings are what a lane waits for others.
+pub const PARTS: [str; 14] = ["engram", "mixes and norms", "q_a and kv", "rows", "q_b", "indexer", "window", "attention", "out_a", "out_b", "router", "up", "down", "meetings"]
+
+/// What ran since the last call was part k.
+priv fn PrefillLane.was(mut pl: PrefillLane, k: u64) {
+    let now = std.perf.now_ns()
+    pl.spent[k] += now - pl.since
+    pl.since = now
+}
+
+priv fn most_of(cap: u64, lanes: u64) -> u64 { (cap + lanes - 1)/lanes }
+
+/// Whether prefill can run this model as it is loaded: all layers in this process.
+pub fn Prefill.fits(m: ds.Model) -> bool { m.first == 0 && m.last == m.hp.layers }
+
+/// tail: tokens whose states prefill leaves in states, as a result with these flags has them; 0 for none.
+pub fn Prefill.new(m: ds.Model, lanes: u64, cap: u64, tail: u64, flags: u32) -> Prefill {
+    let hp = m.hp
+    let fw = hp.rank + 3*hp.head + hp.idx_heads
+    let exact = false
+    for p in m.packs { if p.base.len() != experts.FAST_LEN { exact = true } }
+    let room = room_of(hp)
+    Prefill {
+        cap, fw, room,
+        f: [std.sync.Atomic.new<u32>(0) for i in 0..(cap*fw + lanes*room)],
+        keys: [std.sync.Atomic.new<u16>(0) for i in 0..cap*hp.head],
+        last: [std.sync.Atomic.new<u32>(0) for i in 0..(ds.HC*hp.n + ds.HC)],
+        many: experts.Many.new(cap, hp.n, hp.ff),
+        plain: [std.sync.Atomic.new<u16>(0) for i in 0..(if exact { cap*hp.n } else { 0 })],
+        tail: std.num.min(tail, cap), states: [std.sync.Atomic.new<u16>(0) for i in 0..(std.num.min(tail, cap)*state_bytes(hp, flags)/2)],
+        failed: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+pub fn PrefillLane.new(m: ds.Model, sh: Shared, p: Prefill) -> PrefillLane {
+    let hp = m.hp
+    let most = most_of(p.cap, sh.lanes)
+    let kb = ds.num.lines_of(hp.head)
+    PrefillLane {
+        x: Vec.filled<f32>(most*ds.HC*hp.n, 0.0), pre: Vec.filled<f32>(most*ds.HC, 0.0),
+        sel: Vec.filled<i64>(most*hp.idx_top, 0), cand: Vec.filled<i64>(most*std.num.max(hp.cand_blocks, 1u64), 0), has_cand: false,
+        qr: Vec.filled<u16>(most*hp.rank, 0), mix: Vec.filled<f32>(most*ds.MIX, 0.0), mix_f: Vec.filled<f32>(most*ds.MIX, 0.0),
+        many: experts.ManyLocal.new(p.cap, hp.n, hp.ff), work: Work.new(hp, 1),
+        scores: Vec.filled<f32>(SCORED*(sh.comp_cap + hp.idx_top), 0.0),
+        lines: ds.num.lines(hp.heads*kb), acc: ds.num.lines(hp.heads*kb), st: Vec.filled<[f32; 2]>(hp.heads, [0.0f32; 2]),
+        spent: Vec.filled<u64>(PARTS.len(), 0), since: 0,
+    }
+}
+
+/// Bytes of both for all lanes, without making them: rows is the largest number of compressed rows of a source.
+pub fn prefill_bytes(hp: ds.Hp, lanes: u64, cap: u64, tail: u64, flags: u32, rows: u64, exact: bool) -> u64 {
+    let most = most_of(cap, lanes)
+    let kb = ds.num.lines_of(hp.head)
+    let shared = 4*(cap*(hp.rank + 3*hp.head + hp.idx_heads) + lanes*room_of(hp) + ds.HC*(hp.n + 1)) + 2*cap*hp.head + tail*state_bytes(hp, flags) +
+                 experts.many_bytes(cap, hp.n, hp.ff) + (if exact { 2*cap*hp.n } else { 0 })
+    let work = MAX_T*(16*hp.n + 6*hp.rank + 4*hp.head + 8*hp.experts) + 64*kb*(hp.window + MAX_T + hp.idx_top + 2*hp.heads)
+    let own = most*(4*ds.HC*(hp.n + 1) + 8*(hp.idx_top + hp.cand_blocks) + 2*hp.rank + 8*ds.MIX) + 4*SCORED*(rows + hp.idx_top) +
+              4*BLOCK*ds.HC*hp.n + experts.many_local_bytes(cap, hp.n, hp.ff) + work
+    shared + lanes*own
+}
+
+priv fn room_of(hp: ds.Hp) -> u64 {
+    BLOCK*std.num.max(std.num.max(hp.heads*hp.head + hp.idx_heads*hp.idx_head, (ds.HC + 1)*hp.n), hp.groups*hp.out_rank) + BLOCK*hp.heads*hp.head
+}
+
+/// Runs the tokens at positions pos..pos+nt of a chat, which has run all before them. Every lane calls it with the
+/// same arguments. Behind it the lanes are as after a batch whose only token is the last one: heads(.., [0]) and
+/// layer_of for the next token work. False if the Engram table cannot be read.
+///
+/// flags: with ds.wire.WANT_STATES, those of the last min(nt, p.tail) tokens go to p.states.
+///
+/// One call is one step: between two calls the lanes may run other chats, or give up the rest of the prompt.
+pub fn prefill(m: ds.Model, sh: Shared, p: Prefill, mut pl: PrefillLane, mut ln: Lane, toks: [u64], chat: u64, pos: u64, nt: u64, flags: u32) -> bool needs { std.sys.Fs } {
+    ln.clear_index()
+    assert Prefill.fits(m) && !sh.all_scores && nt >= 1 && nt <= p.cap && pos + nt <= toks.len()
+    let hp = m.hp
+    let n = hp.n
+    let d: [u8] = m.data.view_of()
+    let lo = nt*ln.id/sh.lanes
+    let hi = nt*(ln.id + 1)/sh.lanes
+    for t in lo..hi {
+        let from = m.embd.at + 2*toks[pos + t]*n
+        for s in 0..ds.HC { embed_row(d[from..(from + 2*n)], mut pl.x[(((t - lo)*ds.HC + s)*n)..(((t - lo)*ds.HC + s + 1)*n)]) }
+    }
+    pl.has_cand = false
+    pl.since = std.perf.now_ns()
+    let fine = true
+    let tail = if (flags & ds.wire.WANT_STATES) != 0 { std.num.min(nt, p.tail) } else { 0 }
+    let viewed = tail > 0 && (flags & WANT_VIEW) != 0
+    let width = state_bytes(hp, flags)/2
+    // Of them this lane's, from the token told on.
+    let told = std.num.max(lo, nt - tail)
+    for li in 0..m.layers.len() {
+        if tail > 0 && !viewed && li + TAPS >= hp.layers { mean_own(p, pl, n, width, li + TAPS - hp.layers, lo, told, hi, nt - tail) }
+        if viewed { for k in 0..VIEW_TAPS.len() { if VIEW_TAPS[k] == li { mean_own(p, pl, n, width, k, lo, told, hi, nt - tail) } } }
+        if m.layers[li].engram >= 0 && !engram_own(m, li, sh, p, mut pl, ln.id, toks, pos, lo, hi) { fine = false }
+        pl.was(0)
+        one_layer(m, li, sh, p, mut pl, mut ln, chat, pos, nt, lo, hi, li > 0)
+        if viewed { view_own(m, li, sh, p, pl, chat, pos, width, lo, told, hi, nt - tail) }
+    }
+    // The last token for all lanes.
+    let wide = ds.HC*n
+    if hi == nt && hi > lo {
+        ds.num.give(pl.x[((hi - lo - 1)*wide)..((hi - lo)*wide)], p.last[0..wide])
+        ds.num.give(pl.pre[((hi - lo - 1)*ds.HC)..((hi - lo)*ds.HC)], p.last[wide..(wide + ds.HC)])
+    }
+    if !fine { p.failed.store(1, .Relaxed) }
+    meet(sh, mut ln)
+    ds.num.take(p.last[0..wide], mut ln.x[0..wide])
+    ds.num.take(p.last[wide..(wide + ds.HC)], mut ln.pre[0..ds.HC])
+    ln.has_pre = true
+    ln.has_cand = false
+    p.failed.load(.Relaxed) == 0
+}
+
+priv fn embed_row(w: [u8], mut out: [f32]) {
+    assert w.len() == 2*out.len()
+    for i in 0..out.len() { out[i] = ds.num.wbf(w, 2*i) }
+}
+
+/// tap, and View.enter: the plain mean of the streams as part k of the states, for tokens from..to of a lane that begins
+/// at lo. The states begin with token zero.
+priv fn mean_own(p: Prefill, pl: PrefillLane, n: u64, width: u64, k: u64, lo: u64, from: u64, to: u64, zero: u64) {
+    for t in from..to {
+        let x = pl.x[((t - lo)*ds.HC*n)..((t - lo + 1)*ds.HC*n)]
+        let out = p.states[((t - zero)*width + k*n)..((t - zero)*width + (k + 1)*n)]
+        for i in 0..n { out[i].store(ds.num.bf((x[i] + x[n + i] + x[2*n + i] + x[3*n + i])/4.0), .Relaxed) }
+    }
+}
+
+/// View.leave for the tokens of a lane. The keys of the step are still those of layer g: only the next layer writes others,
+/// and no lane begins with it before all have met; a lane may still write its own then, so it takes only its own.
+priv fn view_own(m: ds.Model, g: u64, sh: Shared, p: Prefill, pl: PrefillLane, chat: u64, pos: u64, width: u64, lo: u64, from: u64, to: u64, zero: u64) {
+    let hp = m.hp
+    let n = hp.n
+    let ratio = m.wiring[g].ratio
+    let keys = 5*n
+    let index = keys + 3*hp.head
+    let row = index + 4*hp.idx_top
+    for t in from..to {
+        let out = p.states[((t - zero)*width)..((t - zero + 1)*width)]
+        let a = t - lo
+        for k in 0..VIEW_KEYS.len() {
+            if VIEW_KEYS[k] == g { for i in 0..hp.head { out[keys + k*hp.head + i].store(p.keys[t*hp.head + i].load(.Relaxed), .Relaxed) } }
+        }
+        for k in 0..VIEW_INDEX.len() {
+            if VIEW_INDEX[k] != g { continue }
+            for i in 0..hp.idx_top {
+                let id = pl.sel[a*hp.idx_top + i].to_u64()
+                let known = if id < (pos + t + 1)/ratio { id.to_u32() } else { 0xffffffffu32 }
+                out[index + 2*(k*hp.idx_top + i)].store((known & 0xffff).to_u16(), .Relaxed)
+                out[index + 2*(k*hp.idx_top + i) + 1].store((known >> 16).to_u16(), .Relaxed)
+            }
+        }
+        if g == VIEW_ROWS {
+            let done = (pos + t + 1) % ratio == 0
+            let at = if done { sh.row(chat, sh.slot[g], (pos + t)/ratio)*(hp.head + hp.idx_head) } else { 0 }
+            for i in 0..hp.head { out[row + i].store(if done { sh.comp[at + i].load(.Relaxed) } else { 0u16 }, .Relaxed) }
+        }
+        if g + 1 == hp.layers {
+            // As exact_heads has it.
+            let cur = Vec.filled<f32>(n, 0.0)
+            let xn = Vec.filled<f32>(n, 0.0)
+            let x = pl.x[(a*ds.HC*n)..((a + 1)*ds.HC*n)]
+            for i in 0..n {
+                let sum = x[i]*pl.pre[a*ds.HC]
+                for s in 1..ds.HC { sum = sum + x[s*n + i]*pl.pre[a*ds.HC + s] }
+                cur[i] = sum
+            }
+            ds.num.rms_weight(cur, n, hp.eps, m.data.view_of(), m.out_norm.at, mut xn, 0)
+            for i in 0..n { out[VIEW_TAPS.len()*n + i].store(ds.num.bf(xn[i]), .Relaxed) }
+        }
+    }
+}
+
+/// The Engram input of a layer for the tokens of a lane, which reads their table rows itself. With the cache for
+/// decoding on, the sum of the orders is taken from their BF16 values, as there; the cache is left alone.
+priv fn engram_own(m: ds.Model, li: u64, sh: Shared, p: Prefill, mut pl: PrefillLane, lane: u64, toks: [u64], pos: u64, lo: u64, hi: u64) -> bool needs { std.sys.Fs } {
+    let hp = m.hp
+    let l = m.layers[li]
+    let d: [u8] = m.data.view_of()
+    let n = hp.n
+    let cols = (hp.gram - 1)*hp.hashes
+    let row = ds.engram_row_bytes(m.engram_table.kind, hp.row_width)
+    let width = cols*hp.row_width
+    let out_w = (ds.HC + 1)*n
+    let gw = l.t[ds.T_ENGRAM_GATE].at
+    let f = p.f[(p.cap*p.fw + lane*p.room)..(p.cap*p.fw + (lane + 1)*p.room)]
+    let ids = Vec.filled<u64>(cols, 0)
+    let table = Vec.filled<u16>(BLOCK*width, 0)
+    let part = Vec.filled<u16>(BLOCK*width, 0)
+    let kv = Vec.filled<f32>(BLOCK*out_w, 0.0)
+    let a = Vec.filled<f32>(n, 0.0)
+    let b = Vec.filled<f32>(n, 0.0)
+    let gates = Vec.filled<f32>(BLOCK*ds.HC, 0.0)
+    let t0 = lo
+    while t0 < hi {
+        let nt = std.num.min(hi - t0, BLOCK)
+        let at: Vec<u64> = []
+        for t in 0..nt {
+            engram_ids(m, l.engram.to_u64(), toks, pos + t0 + t, mut ids)
+            for id in ids { at.push(m.engram_table.at + id*row) }
+        }
+        ds.parts.expect_reads(m.files, at, row)
+        let raw = std.bytes.Bytes.with_capacity(at.len()*row)
+        for from in at { if !ds.parts.pread(m.files, from, row, mut raw) { return false } }
+        if m.engram_table.kind == ds.ENGRAM8 {
+            for r in 0..at.len() {
+                if !ds.load.decode_engram8_row(raw.view_of(), r*row, hp.row_width, mut table, r*hp.row_width) { return false }
+            }
+        } else {
+            for i in 0..nt*width { table[i] = std.bytes.load_u16_le(raw.view_of(), 2*i) }
+        }
+        if sh.cache.on() {
+            let orders = hp.gram - 1
+            let pw = hp.hashes*hp.row_width
+            for o in 0..orders {
+                for t in 0..nt { for i in 0..pw { part[t*pw + i] = table[(t*orders + o)*pw + i] } }
+                ds.num.table_rows(d, l.orders[o], part[0..(nt*pw)], nt, 0, out_w, f, 0)
+                for i in 0..nt*out_w {
+                    let v = ds.num.unbf(ds.num.bf(get(f, i)))
+                    kv[i] = if o == 0 { v } else { kv[i] + v }
+                }
+            }
+        } else {
+            ds.num.table_rows(d, l.t[ds.T_ENGRAM_KV], table[0..(nt*width)], nt, 0, out_w, f, 0)
+            ds.num.take(f[0..(nt*out_w)], mut kv[0..(nt*out_w)])
+        }
+        // As engram.
+        let scale = 1.0 / std.f32.sqrt(n.to_f32())
+        for t in 0..nt {
+            for s in 0..ds.HC {
+                let x0 = ((t0 - lo + t)*ds.HC + s)*n
+                ds.num.rms(pl.x[x0..(x0 + n)], n, hp.eps, mut a, 0)
+                ds.num.rms(kv[(t*out_w + s*n)..(t*out_w + (s + 1)*n)], n, hp.eps, mut b, 0)
+                let sum: f64 = 0.0
+                for i in 0..n { sum += ((a[i]*b[i]) * ds.num.wf(d, gw + 4*(s*n + i))).to_f64() }
+                let dot = sum.to_f32() * scale
+                let mag = std.f32.abs(dot)
+                let root = std.f32.sqrt(if mag < 0.000001 { 0.000001f32 } else { mag })
+                let sign: f32 = if -dot > 0.0 { -1.0 } else { 1.0 }
+                let gate = ds.num.sigmoid(root*sign)
+                gates[t*ds.HC + s] = gate
+                for i in 0..n { pl.x[x0 + i] = pl.x[x0 + i] + kv[t*out_w + ds.HC*n + i]*gate }
+            }
+        }
+        t0 += nt
+    }
+    true
+}
+
+/// mix_rows and finish_mix for the tokens x alone.
+priv fn mix_own(m: ds.Model, x: [f32], fn_t: ds.Tensor, base_t: ds.Tensor, scale_t: ds.Tensor, mut scaled: Vec<f32>, mut out: [f32]) {
+    let hp = m.hp
+    let wide = ds.HC*hp.n
+    let nt = x.len()/wide
+    let d: [u8] = m.data.view_of()
+    let packed = fn_t.kind == ds.BF16
+    if scaled.len() < BLOCK*wide { scaled = Vec.filled<f32>(BLOCK*wide, 0.0) }
+    let scales = [0.0f32; 32]
+    let raw = [0.0f32; 768]
+    for t in 0..nt {
+        scales[t] = ds.num.rms_scale(x[(t*wide)..((t + 1)*wide)], hp.eps)
+        scale_all(x[(t*wide)..((t + 1)*wide)], scales[t], mut scaled[(t*wide)..((t + 1)*wide)])
+    }
+    high_rows(d, fn_t.at, packed, wide, scaled[0..(nt*wide)], nt, 0, ds.MIX, mut raw, ds.MIX)
+    for t in 0..nt { mixes_of(hp, d, base_t, scale_t, raw[(t*ds.MIX)..((t + 1)*ds.MIX)], mut out[(t*ds.MIX)..((t + 1)*ds.MIX)]) }
+}
+
+/// Rows [lo, hi) of the BF16 or F32 matrix at d[at..] times each of nt inputs, into out[token*stride + row].
+/// Each weight becomes a float once for all tokens; the sums are those of router_high and dot_scaled, which add alike.
+priv fn high_rows(d: [u8], at: u64, half: bool, n: u64, x: [f32], nt: u64, lo: u64, hi: u64, mut out: [f32], stride: u64) {
+    let size = if half { 2u64 } else { 4u64 }
+    let row = Vec.filled<f32>(n, 0.0)
+    for r in lo..hi {
+        let t: u64 = 0
+        if ds.num.ZEN && nt > 1 && n % 64 == 0 {
+            let bytes = d[(at + size*r*n)..(at + size*(r + 1)*n)]
+            if half { for i in 0..n { row[i] = ds.num.wbf(bytes, 2*i) } }
+            else { for i in 0..n { row[i] = ds.num.wf(bytes, 4*i) } }
+            while t + 2 <= nt {
+                let v = high_two(row, x[(t*n)..((t + 1)*n)], x[((t + 1)*n)..((t + 2)*n)])
+                out[t*stride + r] = v[0]
+                out[(t + 1)*stride + r] = v[1]
+                t += 2
+            }
+        }
+        while t < nt {
+            let one = x[(t*n)..((t + 1)*n)]
+            out[t*stride + r] = if half { ds.num.router_high(d, at + 2*r*n, one) } else { ds.num.dot_scaled(d, at + 4*r*n, one, 1.0) }
+            t += 1
+        }
+    }
+}
+
+priv fn high_two(w: [f32], x: [f32], y: [f32]) -> [f32; 2] {
+    let n = w.len()/64*64
+    assert x.len() == w.len() && y.len() == w.len()
+    let z = std.simd.f32x8.splat(0.0)
+    let a0 = z
+    let a1 = z
+    let a2 = z
+    let a3 = z
+    let a4 = z
+    let a5 = z
+    let a6 = z
+    let a7 = z
+    let b0 = z
+    let b1 = z
+    let b2 = z
+    let b3 = z
+    let b4 = z
+    let b5 = z
+    let b6 = z
+    let b7 = z
+    let i: u64 = 0
+    while i < n {
+        let w0 = std.simd.f32x8.load_slice(w, i + 0)
+        a0 = w0.fma(std.simd.f32x8.load_slice(x, i + 0), a0)
+        b0 = w0.fma(std.simd.f32x8.load_slice(y, i + 0), b0)
+        let w1 = std.simd.f32x8.load_slice(w, i + 8)
+        a1 = w1.fma(std.simd.f32x8.load_slice(x, i + 8), a1)
+        b1 = w1.fma(std.simd.f32x8.load_slice(y, i + 8), b1)
+        let w2 = std.simd.f32x8.load_slice(w, i + 16)
+        a2 = w2.fma(std.simd.f32x8.load_slice(x, i + 16), a2)
+        b2 = w2.fma(std.simd.f32x8.load_slice(y, i + 16), b2)
+        let w3 = std.simd.f32x8.load_slice(w, i + 24)
+        a3 = w3.fma(std.simd.f32x8.load_slice(x, i + 24), a3)
+        b3 = w3.fma(std.simd.f32x8.load_slice(y, i + 24), b3)
+        let w4 = std.simd.f32x8.load_slice(w, i + 32)
+        a4 = w4.fma(std.simd.f32x8.load_slice(x, i + 32), a4)
+        b4 = w4.fma(std.simd.f32x8.load_slice(y, i + 32), b4)
+        let w5 = std.simd.f32x8.load_slice(w, i + 40)
+        a5 = w5.fma(std.simd.f32x8.load_slice(x, i + 40), a5)
+        b5 = w5.fma(std.simd.f32x8.load_slice(y, i + 40), b5)
+        let w6 = std.simd.f32x8.load_slice(w, i + 48)
+        a6 = w6.fma(std.simd.f32x8.load_slice(x, i + 48), a6)
+        b6 = w6.fma(std.simd.f32x8.load_slice(y, i + 48), b6)
+        let w7 = std.simd.f32x8.load_slice(w, i + 56)
+        a7 = w7.fma(std.simd.f32x8.load_slice(x, i + 56), a7)
+        b7 = w7.fma(std.simd.f32x8.load_slice(y, i + 56), b7)
+        i += 64
+    }
+    [high_sum((a0 + a4) + (a2 + a6), (a1 + a5) + (a3 + a7)), high_sum((b0 + b4) + (b2 + b6), (b1 + b5) + (b3 + b7))]
+}
+
+priv fn high_sum(u: simd<f32, 8>, v: simd<f32, 8>) -> f32 {
+    let a = std.simd.f32x8.to_array(u + v)
+    ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]))
+}
+
+priv fn scale_all(x: [f32], k: f32, mut out: [f32]) {
+    assert x.len() == out.len()
+    for i in 0..x.len() { out[i] = x[i]*k }
+}
+
+/// What finish_mix does with the 24 products of a token.
+priv fn mixes_of(hp: ds.Hp, d: [u8], base_t: ds.Tensor, scale_t: ds.Tensor, raw: [f32], mut out: [f32]) {
+    let s0 = ds.num.wf(d, scale_t.at)
+    let s1 = ds.num.wf(d, scale_t.at + 4)
+    let s2 = ds.num.wf(d, scale_t.at + 8)
+    for s in 0..ds.HC {
+        out[s] = ds.num.sigmoid(raw[s]*s0 + ds.num.wf(d, base_t.at + 4*s)) + hp.hc_eps
+        out[4 + s] = ds.num.sigmoid(raw[4 + s]*s1 + ds.num.wf(d, base_t.at + 4*(4 + s))) * 2.0
+    }
+    let comb = [0.0f32; 16]
+    for src in 0..4 {
+        let max = std.f32.from_bits(0xff800000)
+        for dst in 0..4 {
+            let i = dst + 4*src
+            let v = std.f32.fma(raw[8 + i], s2, ds.num.wf(d, base_t.at + 4*(8 + i)))
+            comb[i] = v
+            if v > max { max = v }
+        }
+        let sum: f32 = 0.0
+        for dst in 0..4 {
+            let v = ds.libm.expf(comb[dst + 4*src] - max)
+            comb[dst + 4*src] = v
+            sum += v
+        }
+        let inv = 1.0 / sum
+        for dst in 0..4 { comb[dst + 4*src] = std.f32.fma(comb[dst + 4*src], inv, hp.hc_eps) }
+    }
+    for round in 0..(2*hp.sinkhorn - 1) {
+        let cols = (round & 1) == 0
+        for a in 0..4 {
+            let sum = hp.hc_eps
+            for b in 0..4 { sum += comb[if cols { a + 4*b } else { b + 4*a }] }
+            let inv = 1.0 / sum
+            for b in 0..4 {
+                let i = if cols { a + 4*b } else { b + 4*a }
+                comb[i] = comb[i] * inv
+            }
+        }
+    }
+    for i in 0..16 { out[8 + i] = comb[i] }
+}
+
+priv fn one_layer(m: ds.Model, li: u64, sh: Shared, p: Prefill, mut pl: PrefillLane, mut ln: Lane, chat: u64, pos: u64, nt: u64, lo: u64, hi: u64, has_pre: bool) {
+    let hp = m.hp
+    let l = m.layers[li]
+    let d: [u8] = m.data.view_of()
+    let n = hp.n
+    let wide = ds.HC*n
+    let count = m.last - m.first
+    let r = l.ratio
+    let rope = rope_of(m, l)
+    let own_kv = r != 0 && l.kv_src == li.to_i64()
+    let own_idx = r != 0 && l.topk_src == li.to_i64()
+    let cslot = if r != 0 { sh.slot[l.kv_src.to_u64()] } else { 0 }
+    let cw = hp.head + hp.idx_head
+    let fw = p.fw
+    let w = std.mem.replace(mut pl.work, Work.none())
+    let scaled = std.mem.replace(mut w.logits, [])
+    // Every lane is past the experts of the layer before.
+    if ln.id == 0 { p.many.rewind() }
+
+    // 1.
+    let t0 = lo
+    while t0 < hi {
+        let some = std.num.min(hi - t0, BLOCK)
+        let a = t0 - lo             // among the tokens of this lane
+        mix_own(m, pl.x[(a*wide)..((a + some)*wide)], l.t[ds.T_HC_ATTN_FN], l.t[ds.T_HC_ATTN_BASE], l.t[ds.T_HC_ATTN_SCALE], mut scaled, mut pl.mix[(a*ds.MIX)..((a + some)*ds.MIX)])
+        for t in 0..some {
+            let xt = pl.x[((a + t)*wide)..((a + t + 1)*wide)]
+            if has_pre { hc_pre(xt, n, pl.pre[((a + t)*ds.HC)..((a + t + 1)*ds.HC)], mut w.cur[0..n]) }
+            else { copy(xt[0..n], mut w.cur[0..n]) }
+            ds.num.norm(w.cur[0..n], hp.eps, d, l.t[ds.T_ATTN_NORM].at, mut w.xa[0..n])
+            ds.num.round_bf(w.xa[0..n], mut w.xa_bf[0..n])
+            w.in_x[t].set(w.xa_bf[0..n])
+        }
+        pl.was(1)
+        let front = t0*fw
+        let xs = w.in_x[0..some]
+        ds.num.product(d, l.t[ds.T_Q_A], xs, 0, hp.rank, p.f, front, fw, mut w.shifted)
+        ds.num.product(d, l.t[ds.T_KV], xs, 0, hp.head, p.f, front + hp.rank, fw, mut w.shifted)
+        if own_kv {
+            ds.num.product(d, l.t[ds.T_COMP_KV], xs, 0, hp.head, p.f, front + hp.rank + hp.head, fw, mut w.shifted)
+            if r > 1 { ds.num.product(d, l.t[ds.T_COMP_GATE], xs, 0, hp.head, p.f, front + hp.rank + 2*hp.head, fw, mut w.shifted) }
+        }
+        if own_idx { ds.num.product(d, l.t[ds.T_IDX_PROJ], xs, 0, hp.idx_heads, p.f, front + hp.rank + 3*hp.head, fw, mut w.shifted) }
+        for t in 0..some {
+            let from = front + t*fw
+            ds.num.take(p.f[from..(from + hp.rank)], mut w.tmp[0..hp.rank])
+            ds.num.norm(w.tmp[0..hp.rank], hp.eps, d, l.t[ds.T_Q_A_NORM].at, mut w.qr[0..hp.rank])
+            ds.num.round_bf(w.qr[0..hp.rank], mut pl.qr[((a + t)*hp.rank)..((a + t + 1)*hp.rank)])
+            ds.num.take(p.f[(from + hp.rank)..(from + hp.rank + hp.head)], mut w.tmp[0..hp.head])
+            ds.num.norm(w.tmp[0..hp.head], hp.eps, d, l.t[ds.T_KV_NORM].at, mut w.kv[0..hp.head])
+            ds.num.turn(rope.turn(pos + t0 + t), false, mut w.kv[0..hp.head])
+            ds.num.halves(w.kv[0..hp.head], mut w.half[0..hp.head])
+            give_half(w.half[0..hp.head], p.keys[((t0 + t)*hp.head)..((t0 + t + 1)*hp.head)])
+        }
+        pl.was(2)
+        t0 += some
+    }
+    meet(sh, mut ln)
+    pl.was(13)
+
+    // 2.
+    if own_kv {
+        compress(m, l, li, sh, p, mut ln, rope, chat, pos, nt, lo, hi, cslot)
+        meet(sh, mut ln)
+        // Lane 0 may have begun a block's inputs in the last step, so only now.
+        if ln.id == 0 { keep_inputs(hp, li, count, r, p, mut ln, chat, pos, nt) }
+        if nt/r >= FAR { for i in 0..FAR { ln.far_id[cslot*FAR + i] = NO_ROW } }
+        else { for b in (pos/r)..((pos + nt)/r) { ln.far_id[cslot*FAR + far_at(chat, b)] = NO_ROW } }
+        pl.was(3)
+    }
+
+    // 3.
+    t0 = lo
+    while t0 < hi {
+        let some = std.num.min(hi - t0, BLOCK)
+        attention(m, l, li, sh, p, mut pl, mut ln, mut w, rope, chat, pos, t0, some, t0 - lo, cslot, cw)
+        let a = t0 - lo
+        mix_own(m, pl.x[(a*wide)..((a + some)*wide)], l.t[ds.T_HC_FFN_FN], l.t[ds.T_HC_FFN_BASE], l.t[ds.T_HC_FFN_SCALE], mut scaled, mut pl.mix_f[(a*ds.MIX)..((a + some)*ds.MIX)])
+        for t in 0..some {
+            let here = t*n
+            hc_pre(pl.x[((a + t)*wide)..((a + t + 1)*wide)], n, pl.mix[((a + t)*ds.MIX)..((a + t)*ds.MIX + ds.HC)], mut w.cur[here..(here + n)])
+            ds.num.norm(w.cur[here..(here + n)], hp.eps, d, l.t[ds.T_FFN_NORM].at, mut w.xa[here..(here + n)])
+            ds.num.round_bf(w.xa[here..(here + n)], mut w.xa_bf[here..(here + n)])
+            ds.num.widen_bf(w.xa_bf[here..(here + n)], mut w.y[here..(here + n)])
+        }
+        pl.was(1)
+        let ne = hp.experts
+        let tg = l.t[ds.T_GATE_INP]
+        if tg.kind != ds.BF16 { high_rows(d, tg.at, tg.kind == ds.ROUTER_HIGH, n, w.y[0..(some*n)], some, 0, ne, mut w.gates[0..(some*ne)], ne) }
+        else {
+            for row in 0..ne {
+                for t in 0..some { w.gates[t*ne + row] = ds.num.dot_bf(d, tg.at + 2*row*n, w.xa_bf[(t*n)..((t + 1)*n)], n) }
+            }
+        }
+        for i in 0..some*ne { w.gates[i] = std.f32.sqrt(ds.moe.softplus(w.gates[i])) }
+        let ids = [0u16; 6]
+        let wts = [0.0f32; 6]
+        for t in 0..some {
+            choose(d, l.t[ds.T_PROBS_B], w.gates[(t*ne)..((t + 1)*ne)], mut ids, mut wts, 0)
+            p.many.put(mut pl.many, t0 + t, w.xa_bf[(t*n)..((t + 1)*n)], ids, wts)
+            if p.plain.len() > 0 { give_half(w.xa_bf[(t*n)..((t + 1)*n)], p.plain[((t0 + t)*n)..((t0 + t + 1)*n)]) }
+        }
+        pl.was(10)
+        t0 += some
+    }
+    meet(sh, mut ln)
+    pl.was(13)
+    // The ring of window keys for the next step, which lane 0 alone writes: nobody reads this layer's before.
+    // The queues of layer_of are cleared here too, as heads of two prompts may follow each other.
+    if ln.id == 0 {
+        for j in 0..JOBS { sh.jobs[j*APART].store(0, .Relaxed) }
+        for t in (nt - std.num.min(nt, sh.raw_cap))..nt {
+            let to = key_at(sh, count, chat, li, pos + t)*hp.head
+            for i in 0..hp.head { sh.raw[to + i].store(p.keys[t*hp.head + i].load(.Relaxed), .Relaxed) }
+        }
+    }
+    let ring = (chat*count + li)*sh.raw_cap
+    for i in ring..(ring + sh.raw_cap) { ln.near_ok[i] = false }
+
+    // 4 and 5.
+    let pk = m.packs[li]
+    if pk.base.len() == experts.FAST_LEN {
+        p.many.up(mut pl.many, pk.data, pk.base, nt, sh.lanes)
+        pl.was(11)
+        meet(sh, mut ln)
+        pl.was(13)
+        p.many.down(mut pl.many, pk.data, pk.base, nt, ln.id, sh.lanes)
+        pl.was(12)
+        meet(sh, mut ln)
+        pl.was(13)
+    } else { exact_experts(m, li, sh, p, mut ln, nt) }
+
+    for t in lo..hi {
+        let a = t - lo
+        unbf_all(p.many.out[(t*n)..((t + 1)*n)], mut w.y[0..n])
+        hc_post(w.y[0..n], n, pl.mix_f[(a*ds.MIX)..((a + 1)*ds.MIX)], mut pl.x[(a*wide)..((a + 1)*wide)])
+        for s in 0..ds.HC { pl.pre[a*ds.HC + s] = pl.mix_f[a*ds.MIX + s] }
+    }
+    pl.was(1)
+    w.logits = move scaled
+    pl.work = move w
+}
+
+priv fn give_half(x: [u16], out: [std.sync.Atomic<u16>]) {
+    assert x.len() == out.len()
+    for i in 0..x.len() { out[i].store(x[i], .Relaxed) }
+}
+
+/// The experts of the reference, four tokens a call, for checks.
+priv fn exact_experts(m: ds.Model, li: u64, sh: Shared, p: Prefill, mut ln: Lane, nt: u64) {
+    let hp = m.hp
+    let n = hp.n
+    let pk = m.packs[li]
+    let x = Vec.filled<u16>(4*n, 0)
+    let ids = [0u16; 24]
+    let wts = [0.0f32; 24]
+    let t0: u64 = 0
+    while t0 < nt {
+        let some = std.num.min(nt - t0, 4u64)
+        ds.num.take_half(p.plain[(t0*n)..((t0 + some)*n)], mut x[0..(some*n)])
+        for i in 0..some*ds.TOP {
+            ids[i] = p.many.ids[t0*ds.TOP + i].load(.Relaxed)
+            wts[i] = std.f32.from_bits(p.many.weights[t0*ds.TOP + i].load(.Relaxed))
+        }
+        experts.run_with(mut ln.experts, sh.tree, mut ln.timing, pk.data, pk.base, x[0..(some*n)], ids[0..(some*ds.TOP)], wts[0..(some*ds.TOP)],
+                         n, hp.ff, ln.id, sh.team, sh.ex, p.many.out[(t0*n)..((t0 + some)*n)])
+        meet(sh, mut ln)
+        t0 += some
+    }
+}
+
+/// The compressed rows of blocks that end with a token of this lane. Blocks that began in the step before are lane 0's,
+/// which alone has their first inputs.
+priv fn compress(m: ds.Model, l: ds.Layer, li: u64, sh: Shared, p: Prefill, mut ln: Lane, rope: ds.num.Rope, chat: u64, pos: u64, nt: u64, lo: u64, hi: u64, cslot: u64) {
+    let hp = m.hp
+    let d: [u8] = m.data.view_of()
+    let r = l.ratio
+    let head = hp.head
+    let count = m.last - m.first
+    let kv = Vec.filled<f32>(r*head, 0.0)
+    let sc = Vec.filled<f32>(r*head, 0.0)
+    let sx = Vec.filled<f32>(r, 0.0)
+    let sy = Vec.filled<f32>(r, 0.0)
+    let pooled = Vec.filled<f32>(head, 0.0)
+    let lat = Vec.filled<f32>(head, 0.0)
+    let lat_bf = Vec.filled<u16>(head, 0)
+    let ik = Vec.filled<f32>(hp.idx_head, 0.0)
+    let ikn = Vec.filled<f32>(hp.idx_head, 0.0)
+    for b in (pos/r)..((pos + nt)/r) {
+        let old = b*r < pos
+        let end = b*r + r - 1 - std.num.min(pos, b*r + r - 1)       // the token that fills it
+        if (if old { ln.id != 0 } else { end < lo || end >= hi }) { continue }
+        for q in 0..r {
+            let at = b*r + q
+            if at < pos {
+                let from = ((chat*count + li)*ln.st_cap + at % ln.st_cap)*head
+                for i in 0..head { kv[q*head + i] = ln.st_kv[from + i]; sc[q*head + i] = ln.st_sc[from + i] }
+            } else {
+                let from = (at - pos)*p.fw + hp.rank + head
+                ds.num.take(p.f[from..(from + head)], mut kv[(q*head)..((q + 1)*head)])
+                if r > 1 { ds.num.take(p.f[(from + head)..(from + 2*head)], mut sc[(q*head)..((q + 1)*head)]) }
+            }
+        }
+        for i in 0..head {
+            for q in 0..r { sx[q] = sc[q*head + i] }
+            ds.num.soft_max(sx, r, mut sy)
+            let sum: f64 = 0.0
+            for q in 0..r { sum += (kv[q*head + i] * sy[q]).to_f64() }
+            pooled[i] = sum.to_f32()
+        }
+        ds.num.rms_weight(pooled, head, hp.eps, d, l.t[ds.T_COMP_NORM].at, mut lat, 0)
+        for i in 0..head { lat_bf[i] = ds.num.bf(lat[i]) }
+        for i in 0..hp.idx_head { ik[i] = ds.num.dot_bf(d, l.t[ds.T_IDX_K].at + 2*i*head, lat_bf, head) }
+        ds.num.rms_weight(ik, hp.idx_head, hp.eps, d, l.t[ds.T_IDX_K_NORM].at, mut ikn, 0)
+        ds.num.rope(rope, b*r, false, mut ikn, hp.idx_head - hp.rot)
+        ds.num.rope(rope, b*r, false, mut lat, head - hp.rot)
+        let row = sh.row(chat, cslot, b)*(head + hp.idx_head)
+        for i in 0..head { sh.comp[row + i].store(ds.num.half(lat[i]), .Relaxed) }
+        for i in 0..hp.idx_head { sh.comp[row + head + i].store(ds.num.half(ikn[i]), .Relaxed) }
+    }
+}
+
+/// The compressor inputs that later steps, or a rollback, may ask for.
+priv fn keep_inputs(hp: ds.Hp, li: u64, count: u64, r: u64, p: Prefill, mut ln: Lane, chat: u64, pos: u64, nt: u64) {
+    for t in (nt - std.num.min(nt, ln.st_cap))..nt {
+        let to = ((chat*count + li)*ln.st_cap + (pos + t) % ln.st_cap)*hp.head
+        let from = t*p.fw + hp.rank + hp.head
+        ds.num.take(p.f[from..(from + hp.head)], mut ln.st_kv[to..(to + hp.head)])
+        if r > 1 { ds.num.take(p.f[(from + hp.head)..(from + 2*hp.head)], mut ln.st_sc[to..(to + hp.head)]) }
+        else { zero(mut ln.st_sc[to..(to + hp.head)]) }
+    }
+}
+
+/// From the queries to the streams behind attention, for tokens t0..t0+nt of the step, which are a.. of this lane.
+priv fn attention(m: ds.Model, l: ds.Layer, li: u64, sh: Shared, p: Prefill, mut pl: PrefillLane, mut ln: Lane, mut w: Work, rope: ds.num.Rope,
+                  chat: u64, pos: u64, t0: u64, nt: u64, a: u64, cslot: u64, cw: u64) {
+    let hp = m.hp
+    let d: [u8] = m.data.view_of()
+    let n = hp.n
+    let wide = ds.HC*n
+    let r = l.ratio
+    let head = hp.head
+    let hw = hp.heads*head
+    let qw = hw + hp.idx_heads*hp.idx_head
+    let count = m.last - m.first
+    let own = p.cap*p.fw + ln.id*p.room
+    let f = p.f[own..(own + p.room)]        // queries, later the outputs of out_a and out_b; behind them attention
+    let att = p.room - BLOCK*hw
+    let first = pos + t0
+    let own_idx = r != 0 && l.topk_src == li.to_i64()
+    let seen = if own_idx { (first + nt)/r } else { 0 }
+    let pick = own_idx && hp.cand_src == li.to_i64()
+    let bs = std.num.max(hp.cand_block, 1u64)
+    // Of the block, not of the step: while all rows are chosen, scores make no difference.
+    let scored = own_idx && (seen > hp.idx_top || (pick && (seen + bs - 1)/bs > hp.cand_blocks))
+    let turns = [rope.turn(first + t) for t in 0..nt]
+    for t in 0..nt { ds.num.prepare_token(mut w.in_q, t, nt, pl.qr[((a + t)*hp.rank)..((a + t + 1)*hp.rank)], l.t[ds.T_Q_B].kind, scored) }
+    ds.num.product(d, l.t[ds.T_Q_B], w.in_q[0..nt], 0, hw, f, 0, qw, mut w.shifted)
+    if scored { ds.num.product(d, l.t[ds.T_IDX_Q_B], w.in_q[0..nt], 0, hp.idx_heads*hp.idx_head, f, hw, qw, mut w.shifted) }
+    pl.was(4)
+    if own_idx { select(m, li, l, sh, p, mut pl, f, turns, chat, pos, t0, nt, a, cslot, scored, pick) }
+
+    pl.was(5)
+    // The window of all tokens as floats.
+    let kb = ds.num.lines_of(head)
+    let low = if first + 1 > hp.window { first + 1 - hp.window } else { 0 }
+    for kp in low..(first + nt) {
+        if kp >= pos { ds.num.take_half(p.keys[((kp - pos)*head)..((kp - pos + 1)*head)], mut w.half[0..head]) }
+        else {
+            let at = key_at(sh, count, chat, li, kp)*head
+            ds.num.take_half(sh.raw[at..(at + head)], mut w.half[0..head])
+        }
+        ds.num.widen_half(w.half[0..head], mut w.wide[((kp - low)*kb)..((kp - low + 1)*kb)])
+    }
+    for c in 0..hp.idx_top { w.held[c] = NO_ROW }
+    let scale = 1.0 / std.f32.sqrt(head.to_f32())
+    let quick = ds.num.wide_heads(head)
+    pl.was(6)
+    for t in 0..nt {
+        let q = first + t
+        let nc: u64 = 0
+        if r != 0 {
+            let nv = (q + 1)/r
+            let sel = (a + t)*hp.idx_top
+            while nc < hp.idx_top && pl.sel[sel + nc].to_u64() < nv {
+                let place = sh.row(chat, cslot, pl.sel[sel + nc].to_u64())
+                if w.held[nc] != place {
+                    ds.num.take_half(sh.comp[(place*cw)..(place*cw + head)], mut w.half[0..head])
+                    ds.num.widen_half(w.half[0..head], mut w.comp[(nc*kb)..((nc + 1)*kb)])
+                    w.held[nc] = place
+                }
+                nc += 1
+            }
+        }
+        let k0 = (if q + 1 > hp.window { q + 1 - hp.window } else { 0 }) - low
+        let nk = q + 1 - low - k0
+        for h in 0..hp.heads {
+            query(f[(t*qw + h*head)..(t*qw + (h + 1)*head)], turns[t], mut w.q[0..head], mut pl.lines[(h*kb)..((h + 1)*kb)])
+            pl.st[h] = [std.f32.from_bits(0xff800000), 0.0f32]
+        }
+        for line in mut pl.acc { line.b = [0u8; 64] }
+        // Eight keys stay in the first cache while every head meets them.
+        let k: u64 = 0
+        while quick && k < nk + nc {
+            let some = std.num.min(if k < nk { nk - k } else { nk + nc - k }, 8u64)
+            let part = if k < nk { w.wide[((k0 + k)*kb)..((k0 + k + some)*kb)] } else { w.comp[((k - nk)*kb)..((k - nk + some)*kb)] }
+            for h in 0..hp.heads {
+                attend_wide(part, pl.lines[(h*kb)..((h + 1)*kb)], scale, mut w.s[0..some], mut w.w[0..some], mut w.cut[0..some], mut pl.acc[(h*kb)..((h + 1)*kb)], mut pl.st[h])
+            }
+            k += some
+        }
+        for h in 0..hp.heads {
+            if quick { for i in 0..head { w.acc[i] = ds.num.float_at(pl.acc[(h*kb)..((h + 1)*kb)], i) } }
+            else {
+                zero(mut w.acc[0..head])
+                for i in 0..head { w.q[i] = ds.num.float_at(pl.lines[(h*kb)..((h + 1)*kb)], i) }
+                for c in 0..(nk + nc) {
+                    let line = if c < nk { w.wide[((k0 + c)*kb)..((k0 + c + 1)*kb)] } else { w.comp[((c - nk)*kb)..((c - nk + 1)*kb)] }
+                    for i in 0..head { w.tmp[i] = ds.num.float_at(line, i) }
+                    attend(w.tmp, ds.num.dot_keys(w.tmp, w.q[0..head], head) * scale, head, mut w.acc[0..head], mut pl.st[h])
+                }
+            }
+            let to = att + t*hw + h*head
+            add_sink(ds.num.wf(d, l.t[ds.T_SINKS].at + 4*h), pl.st[h], turns[t], mut w.acc[0..head], f[to..(to + head)])
+        }
+    }
+
+    pl.was(7)
+    let ow = hp.groups*hp.out_rank
+    let gw = hw/hp.groups
+    for g in 0..hp.groups {
+        for t in 0..nt {
+            let from = att + t*hw + g*gw
+            ds.num.take(f[from..(from + gw)], mut w.group)
+            ds.num.round_bf(w.group, mut w.group_bf)
+            ds.num.prepare_token(mut w.in_a, t, nt, w.group_bf, l.t[ds.T_OUT_A].kind, false)
+        }
+        // As there may be fewer rows to a group than a strip has.
+        ds.num.product(d, l.t[ds.T_OUT_A], w.in_a[0..nt], g*hp.out_rank, (g + 1)*hp.out_rank, f, 0, ow, mut w.shifted)
+    }
+    pl.was(8)
+    for t in 0..nt {
+        ds.num.take(f[(t*ow)..((t + 1)*ow)], mut w.tmp[0..ow])
+        ds.num.round_bf(w.tmp[0..ow], mut w.half[0..ow])
+        ds.num.prepare_token(mut w.in_b, t, nt, w.half[0..ow], l.t[ds.T_OUT_B].kind, false)
+    }
+    ds.num.product(d, l.t[ds.T_OUT_B], w.in_b[0..nt], 0, n, f, 0, n, mut w.shifted)
+    pl.was(9)
+    for t in 0..nt {
+        ds.num.take(f[(t*n)..((t + 1)*n)], mut w.y[0..n])
+        hc_post(w.y[0..n], n, pl.mix[((a + t)*ds.MIX)..((a + t + 1)*ds.MIX)], mut pl.x[((a + t)*wide)..((a + t + 1)*wide)])
+    }
+}
+
+/// The compressed rows each token attends to, as in layer_of: scores of the rows it sees, or of those in its candidate
+/// blocks, the candidate blocks for later layers, and the best rows.
+priv fn select(m: ds.Model, li: u64, l: ds.Layer, sh: Shared, p: Prefill, mut pl: PrefillLane, f: [std.sync.Atomic<u32>], turns: [ds.num.Turn],
+               chat: u64, pos: u64, t0: u64, nt: u64, a: u64, cslot: u64, scored: bool, pick: bool) {
+    let hp = m.hp
+    let r = l.ratio
+    let first = pos + t0
+    let ninf = std.f32.from_bits(0xff800000)
+    let bs = std.num.max(hp.cand_block, 1u64)
+    let within = hp.cand_src >= 0 && hp.cand_src < li.to_i64() && pl.has_cand
+    let hw = hp.heads*hp.head
+    let iw_n = hp.idx_heads*hp.idx_head
+    let qw = hw + iw_n
+    if !scored {
+        for t in 0..nt {
+            for i in 0..hp.idx_top { pl.sel[(a + t)*hp.idx_top + i] = i.to_i64() }
+            if pick { for i in 0..hp.cand_blocks { pl.cand[(a + t)*hp.cand_blocks + i] = i.to_i64() } }
+        }
+        if pick { pl.has_cand = true }
+        return
+    }
+    let iq = Vec.filled<f32>(SCORED*iw_n, 0.0)
+    let iw = Vec.filled<f32>(SCORED*hp.idx_heads, 0.0)
+    let iscale = 1.0 / std.f32.sqrt(iw_n.to_f32())
+    let tight: Vec<f32> = []
+    let original: Vec<u64> = []
+    let best_of: Vec<f32> = []
+    let half = Vec.filled<u16>(hp.idx_head, 0)
+    let keys = Vec.filled<f32>(8*hp.idx_head, 0.0)          // [dimension][row] of eight rows
+    let one = Vec.filled<f32>(hp.idx_head, 0.0)
+    let cw = hp.head + hp.idx_head
+    let room = sh.comp_cap + hp.idx_top
+    let g: u64 = 0
+    while g < nt {
+        let some = std.num.min(nt - g, SCORED)
+        for t in 0..some {
+            for h in 0..hp.idx_heads {
+                let at = t*iw_n + h*hp.idx_head
+                ds.num.take(f[((g + t)*qw + hw + h*hp.idx_head)..((g + t)*qw + hw + (h + 1)*hp.idx_head)], mut iq[at..(at + hp.idx_head)])
+                ds.num.turn(turns[g + t], false, mut iq[at..(at + hp.idx_head)])
+                iw[t*hp.idx_heads + h] = get(p.f, (t0 + g + t)*p.fw + hp.rank + 3*hp.head + h) * iscale
+            }
+        }
+        let seen = (first + g + some)/r
+        // By eight rows, for which tokens. A token may get scores of rows it must not choose; nobody looks at them.
+        let wants = Vec.filled<u8>((seen + 7)/8, if within { 0u8 } else { 255u8 })
+        if within {
+            for t in 0..some {
+                let nv = (first + g + t + 1)/r
+                let nb = (nv + bs - 1)/bs
+                let bit = 1u8 << t.to_u8()
+                let all = nb <= hp.cand_blocks
+                for c in 0..(if all { nb } else { hp.cand_blocks }) {
+                    let b = if all { c } else { pl.cand[(a + g + t)*hp.cand_blocks + c].to_u64() }
+                    if b >= nb { continue }
+                    for e in (b*bs/8)..((std.num.min((b + 1)*bs, nv) + 7)/8) { wants[e] = wants[e] | bit }
+                }
+            }
+        }
+        for e in 0..wants.len() {
+            let who = wants[e]
+            if who == 0 { continue }
+            let rows = std.num.min(seen - 8*e, 8u64)
+            for q in 0..rows {
+                let from = sh.row(chat, cslot, 8*e + q)*cw + hp.head
+                ds.num.take_half(sh.comp[from..(from + hp.idx_head)], mut half)
+                for i in 0..hp.idx_head { keys[8*i + q] = ds.num.unhalf(half[i]) }
+            }
+            for t in 0..some {
+                if (who >> t.to_u8()) & 1 == 0 { continue }
+                let to = t*room + 8*e
+                if ds.num.X86 && hp.idx_head == 128 && rows == 8 {
+                    score_eight(iq[(t*iw_n)..((t + 1)*iw_n)], iw[(t*hp.idx_heads)..((t + 1)*hp.idx_heads)], keys, mut pl.scores[to..(to + 8)])
+                    continue
+                }
+                for q in 0..rows {
+                    for i in 0..hp.idx_head { one[i] = keys[8*i + q] }
+                    let score: f32 = 0.0
+                    for h in 0..hp.idx_heads {
+                        let qk = index_dot(iq[(t*iw_n + h*hp.idx_head)..(t*iw_n + (h + 1)*hp.idx_head)], one)
+                        score = ds.num.accumulate(if qk > 0.0 { qk } else { 0.0 }, iw[t*hp.idx_heads + h], score)
+                    }
+                    pl.scores[to + q] = score
+                }
+            }
+        }
+        for t in 0..some {
+            let nv = (first + g + t + 1)/r
+            let nb = (nv + bs - 1)/bs
+            let k = hp.idx_top
+            if within && nb > hp.cand_blocks {
+                // As in layer_of: the first k places as they are, then only rows that have a score.
+                let limit = k + hp.cand_blocks*bs
+                if tight.len() < limit { tight = Vec.filled<f32>(limit, ninf); original = Vec.filled<u64>(limit, 0) }
+                for i in 0..k { tight[i] = ninf; original[i] = i }
+                let end = k
+                for c in pl.cand[((a + g + t)*hp.cand_blocks)..((a + g + t + 1)*hp.cand_blocks)] {
+                    let from = c.to_u64()*bs
+                    for row in from..std.num.min(from + bs, nv) {
+                        let i = if row < k { row } else { end }
+                        if row >= k { end += 1 }
+                        tight[i] = pl.scores[t*room + row]
+                        original[i] = row
+                    }
+                }
+                top_rows(tight, end, k, mut pl.sel, (a + g + t)*k)
+                for i in ((a + g + t)*k)..((a + g + t + 1)*k) { pl.sel[i] = original[pl.sel[i].to_u64()].to_i64() }
+                continue
+            }
+            let long = std.num.max(nv, k)
+            for i in nv..long { pl.scores[t*room + i] = ninf }
+            if pick {
+                let most = std.num.max(nb, hp.cand_blocks)
+                if best_of.len() < most { best_of = Vec.filled<f32>(most + 1024, 0.0) }
+                for b in 0..most {
+                    let best = std.f32.from_bits(0xff7fffff)
+                    for row in (b*bs)..std.num.min((b + 1)*bs, nv) { let v = pl.scores[t*room + row]; if v > best { best = v } }
+                    best_of[b] = best + (if nv > 0 && b == (nv - 1)/bs { 1e30f32 } else { 0.0f32 })
+                }
+                top_rows(best_of, most, hp.cand_blocks, mut pl.cand, (a + g + t)*hp.cand_blocks)
+            }
+            top_rows(pl.scores[(t*room)..(t*room + long)], long, k, mut pl.sel, (a + g + t)*k)
+        }
+        g += some
+    }
+    if pick { pl.has_cand = true }
+}
+
+/// The scores of eight rows for one token: index_dot of each head, 128 wide, and its accumulate. A register holds one place
+/// of the sum for all rows, so nothing is added across a register, and the additions are those of index_dot in their order.
+priv fn score_eight(q: [f32], weights: [f32], keys: [f32], mut out: [f32]) {
+    let heads = weights.len()
+    assert q.len() == 128*heads && keys.len() == 1024 && out.len() == 8
+    let score = std.simd.f32x8.splat(0.0)
+    let none = std.simd.f32x8.splat(0.0)
+    for h in 0..heads {
+        let x = q[(128*h)..(128*h + 128)]
+        let dot = if ds.num.ZEN {
+            // Places a0+a4, a2+a6, a1+a5, a3+a7 of the last register there.
+            ((zen_place(x, keys, 0) + zen_place(x, keys, 4)) + (zen_place(x, keys, 2) + zen_place(x, keys, 6))) +
+            ((zen_place(x, keys, 1) + zen_place(x, keys, 5)) + (zen_place(x, keys, 3) + zen_place(x, keys, 7)))
+        } else {
+            ((avx_place(x, keys, 0) + avx_place(x, keys, 4)) + (avx_place(x, keys, 1) + avx_place(x, keys, 5))) +
+            ((avx_place(x, keys, 2) + avx_place(x, keys, 6)) + (avx_place(x, keys, 3) + avx_place(x, keys, 7)))
+        }
+        score = score + dot.max(none)*std.simd.f32x8.splat(weights[h])
+    }
+    score.store_slice(mut out, 0)
+}
+
+/// Place l of the eight sums c[0..8] of index_dot, added as there.
+@inline(always)
+priv fn zen_place(q: [f32], k: [f32], l: u64) -> simd<f32, 8> {
+    ((two(q, k, l) + two(q, k, l + 32)) + (two(q, k, l + 16) + two(q, k, l + 48))) +
+    ((two(q, k, l + 8) + two(q, k, l + 40)) + (two(q, k, l + 24) + two(q, k, l + 56)))
+}
+
+@inline(always)
+priv fn two(q: [f32], k: [f32], i: u64) -> simd<f32, 8> {
+    let none = std.simd.f32x8.splat(0.0)
+    std.simd.f32x8.splat(q[i + 64]).fma(std.simd.f32x8.load_slice(k, 8*(i + 64)), std.simd.f32x8.splat(q[i]).fma(std.simd.f32x8.load_slice(k, 8*i), none))
+}
+
+@inline(always)
+priv fn avx_place(q: [f32], k: [f32], l: u64) -> simd<f32, 8> {
+    (four(q, k, l) + four(q, k, l + 16)) + (four(q, k, l + 8) + four(q, k, l + 24))
+}
+
+@inline(always)
+priv fn four(q: [f32], k: [f32], i: u64) -> simd<f32, 8> {
+    let sum = std.simd.f32x8.splat(0.0)
+    for j in 0..4 { sum = std.simd.f32x8.splat(q[i + 32*j]).fma(std.simd.f32x8.load_slice(k, 8*(i + 32*j)), sum) }
+    sum
+}
+
+pub fn wait_all(sh: Shared, mut ln: Lane) { meet(sh, mut ln) }
+
+/// Of all that a chat 0 has behind a prompt: window keys, compressed rows, waiting compressor inputs of lane 0 and the
+/// streams of token t.
+pub fn state_digest(m: ds.Model, sh: Shared, ln: Lane, t: u64) -> u64 {
+    let hp = m.hp
+    let all = std.bytes.Bytes.with_capacity(2*(sh.raw.len() + sh.comp.len()) + 4*(ln.st_kv.len() + ln.st_sc.len()))
+    for i in 0..sh.raw.len() { all.push_u16_le(sh.raw[i].load(.Relaxed)) }
+    for i in 0..sh.comp.len() { all.push_u16_le(sh.comp[i].load(.Relaxed)) }
+    for v in ln.st_kv { all.push_u32_le(v.to_bits()) }
+    for v in ln.st_sc { all.push_u32_le(v.to_bits()) }
+    for v in ln.x[(t*ds.HC*hp.n)..((t + 1)*ds.HC*hp.n)] { all.push_u32_le(v.to_bits()) }
+    for v in ln.pre[(t*ds.HC)..((t + 1)*ds.HC)] { all.push_u32_le(v.to_bits()) }
+    std.hash.xxh64(all.view_of(), 0)
+}

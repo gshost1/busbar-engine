@@ -1,0 +1,151 @@
+namespace ds.hop;
+
+// The state of a batch of tokens between two layers, as bytes: everything the layers from
+// `at` on read that the layers before `at` made. Little endian, in this order:
+//   tokens       [nt] u32
+//   pre weights  [nt][4] f32 of the expert half of layer at-1
+//   streams      [nt][4][n] f32, or BF16 with half
+//   chosen rows  [nt][min(idx_top, visible rows)] u32, if a later layer uses a choice made before
+//   blocks       [nt][min(cand_blocks, visible blocks)] u32, if a later layer scores within them
+//   for each layer before `at` whose compressed rows a later one reads:
+//   new rows     [rows finished by these tokens][head + idx_head] half floats
+// The length follows from the position and the number of tokens alone, so a receiver knows it
+// before it reads the body. Chosen rows and blocks are ascending, and those a position cannot
+// see come last and have no effect, so they are left out.
+
+@derive(Copy)
+priv struct Source { layer: u64, ratio: u64 }
+
+pub struct Plan {
+    at: u64
+    n: u64
+    top: u64            // 0: no later layer uses a choice made before `at`
+    top_ratio: u64
+    blocks: u64         // 0: no later layer scores within blocks chosen before `at`
+    block: u64
+    block_ratio: u64
+    rows: Vec<Source>
+    width: u64          // half floats in a compressed row
+    half: bool          // the streams travel as BF16, rounded, instead of as they are
+}
+
+/// What crosses the boundary in front of layer at.
+pub fn Plan.new(m: ds.Model, at: u64) -> Plan {
+    let hp = m.hp
+    let p = Plan { at, n: hp.n, top: 0, top_ratio: 1, blocks: 0, block: std.num.max(hp.cand_block, 1u64), block_ratio: 1,
+                   rows: [], width: hp.head + hp.idx_head, half: false }
+    let edge = at.to_i64()
+    for l in at..hp.layers {
+        let w = m.wiring[l]
+        if w.ratio == 0 { continue }
+        if w.topk_src < edge { p.top = hp.idx_top; p.top_ratio = w.ratio }
+        if w.topk_src == l.to_i64() && hp.cand_src >= 0 && hp.cand_src < edge {
+            p.blocks = hp.cand_blocks
+            p.block_ratio = w.ratio
+        }
+        if w.kv_src < edge {
+            let known = false
+            for s in p.rows { if s.layer == w.kv_src.to_u64() { known = true } }
+            if !known { p.rows.push(Source { layer: w.kv_src.to_u64(), ratio: w.ratio }) }
+        }
+    }
+    p
+}
+
+pub fn Plan.needs(p: Plan, layer: u64) -> bool {
+    for s in p.rows { if s.layer == layer { return true } }
+    false
+}
+
+/// Compressed rows and blocks of them that the token at position pos may see.
+priv fn seen_rows(p: Plan, pos: u64) -> u64 { std.num.min(p.top, (pos + 1)/p.top_ratio) }
+
+priv fn seen_blocks(p: Plan, pos: u64) -> u64 { std.num.min(p.blocks, ((pos + 1)/p.block_ratio + p.block - 1)/p.block) }
+
+/// Bytes of one value of a stream.
+priv fn Plan.value(p: Plan) -> u64 { if p.half { 2 } else { 4 } }
+
+/// Bytes of the state of nt tokens at positions pos and up.
+pub fn Plan.size(p: Plan, pos: u64, nt: u64) -> u64 {
+    let sum = nt*(4 + 4*ds.HC + p.value()*ds.HC*p.n)
+    for t in 0..nt { sum += 4*(seen_rows(p, pos + t) + seen_blocks(p, pos + t)) }
+    for s in p.rows { sum += 2*p.width*((pos + nt)/s.ratio - pos/s.ratio) }
+    sum
+}
+
+/// Writes the state after a lane has run every layer before p.at. toks are the tokens from
+/// position 0. Compressed rows come from sh, which holds them after the lane's last meeting. The tokens
+/// are those of chat, from token `from` of the lane's batch on.
+pub fn encode(p: Plan, sh: ds.layer.Shared, ln: ds.layer.Lane, toks: [u64], chat: u64, from: u64, pos: u64, nt: u64) -> std.bytes.Bytes {
+    let size = p.size(pos, nt)
+    let out = std.bytes.Bytes.with_capacity(size)
+    for t in 0..nt { out.push_u32_le(toks[pos + t].to_u32()) }
+    for i in (from*ds.HC)..((from + nt)*ds.HC) { out.push_u32_le(ln.pre[i].to_bits()) }
+    let x = ln.x[(from*ds.HC*p.n)..((from + nt)*ds.HC*p.n)]
+    if p.half { for v in x { out.push_u16_le(ds.num.bf(v)) } } else { for v in x { out.push_u32_le(v.to_bits()) } }
+    for t in 0..nt { for i in 0..seen_rows(p, pos + t) { out.push_u32_le(ln.sel[(from + t)*p.top + i].to_u32()) } }
+    for t in 0..nt { for i in 0..seen_blocks(p, pos + t) { out.push_u32_le(ln.cand[(from + t)*p.blocks + i].to_u32()) } }
+    for s in p.rows {
+        for row in (pos/s.ratio)..((pos + nt)/s.ratio) {
+            let at = sh.row(chat, sh.slot[s.layer], row)*p.width
+            for i in 0..p.width { out.push_u16_le(sh.comp[at + i].load(.Relaxed)) }
+        }
+    }
+    assert out.len() == size
+    out
+}
+
+/// Token t of an encoded state.
+pub fn token(body: [u8], t: u64) -> u64 { std.bytes.load_u32_le(body, 4*t).to_u64() }
+
+/// Puts the state where the layers from p.at on read it. Lane 0 stores the compressed rows; the
+/// first layer has a meeting before anyone reads them.
+pub fn decode(p: Plan, sh: ds.layer.Shared, mut ln: ds.layer.Lane, d: [u8], chat: u64, from: u64, pos: u64, nt: u64) {
+    assert d.len() == p.size(pos, nt)
+    let at = 4*nt
+    for i in 0..(nt*ds.HC) { ln.pre[from*ds.HC + i] = ds.num.wf(d, at + 4*i) }
+    ln.has_pre = true
+    at += 4*nt*ds.HC
+    let x0 = from*ds.HC*p.n
+    if p.half { for i in 0..(nt*ds.HC*p.n) { ln.x[x0 + i] = ds.num.wbf(d, at + 2*i) } }
+    else { for i in 0..(nt*ds.HC*p.n) { ln.x[x0 + i] = ds.num.wf(d, at + 4*i) } }
+    at += p.value()*nt*ds.HC*p.n
+    if p.top > 0 {
+        for t in 0..nt {
+            let seen = seen_rows(p, pos + t)
+            for i in 0..p.top { ln.sel[(from + t)*p.top + i] = if i < seen { std.bytes.load_u32_le(d, at + 4*i).to_i64() } else { UNSEEN } }
+            at += 4*seen
+        }
+    }
+    if p.blocks > 0 {
+        for t in 0..nt {
+            let seen = seen_blocks(p, pos + t)
+            for i in 0..p.blocks { ln.cand[(from + t)*p.blocks + i] = if i < seen { std.bytes.load_u32_le(d, at + 4*i).to_i64() } else { UNSEEN } }
+            at += 4*seen
+        }
+        ln.has_cand = true
+    }
+    for s in p.rows {
+        for row in (pos/s.ratio)..((pos + nt)/s.ratio) {
+            if ln.id == 0 {
+                assert row < sh.comp_cap
+                let to = sh.row(chat, sh.slot[s.layer], row)*p.width
+                for i in 0..p.width { sh.comp[to + i].store(std.bytes.load_u16_le(d, at + 2*i), .Relaxed) }
+            }
+            at += 2*p.width
+        }
+    }
+    assert at == d.len()
+}
+
+priv const UNSEEN: i64 = 0x7fffffffffff
+
+/// No state of one token below max_pos is longer than this.
+pub fn Plan.most(p: Plan, max_pos: u64) -> u64 { p.size(max_pos - 1, 1) + 2*p.width*p.rows.len() }
+
+/// No state of this boundary is longer than this.
+pub fn Plan.limit(p: Plan) -> u64 {
+    let sum = ds.layer.MAX_T*(4 + 4*ds.HC + p.value()*ds.HC*p.n + 4*p.top + 4*p.blocks)
+    for s in p.rows { sum += 2*p.width*(ds.layer.MAX_T/s.ratio + 1) }
+    sum
+}

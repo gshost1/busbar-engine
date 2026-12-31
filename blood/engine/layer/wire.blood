@@ -1,0 +1,241 @@
+namespace ds.wire;
+
+// Messages between relay stages and the TCP links they travel on.
+//
+// A message is a header of HEAD bytes and a body. All of the header is in every message, so a
+// stage that gets anything from the wrong run, the wrong model or the wrong neighbour sees it at
+// once. Every chat has epochs and positions of its own; the messages of one chat never overtake each
+// other, those of different chats may. HELLO has in place of the chat how many there are, and in place of flags whether
+// streams travel as BF16. Nothing here proves who sent a message: whoever reaches the port can take part.
+
+pub const HEAD: u64 = 92
+pub const MAGIC: u32 = 0x4c524242      // "BBRL"
+pub const VERSION: u32 = 9
+
+// Kinds. The first four and BYE travel along the ring in order, through the lanes of each stage.
+pub const STEP: u32 = 1        // the state of nt tokens at pos (hop.blood)
+pub const RESULT: u32 = 2      // from the last stage to the first, for every step: next token u64, digest u64,
+                               // and with WANT_STATES what the drafter reads of its nt tokens (layer.blood, tap)
+pub const ROLLBACK: u32 = 3    // forget every token from pos on; begins the next epoch
+pub const READY: u32 = 4       // sent round once: every stage has loaded its layers; carries what is known of
+                               // all weights: per tensor its mark u64 and how many stages found that u64
+pub const BYE: u32 = 5         // the end of all runs; a connection that closes without it is an error. Every stage adds
+                               // what it did, STATS numbers u64
+pub const HELLO: u32 = 6       // first message of the side that connects: max_pos, keep, dense, head and four expert settings (all u64), then
+                               // the sender's mark u64 of every tensor (parts.blood, Parts.marks)
+pub const WELCOME: u32 = 7     // its answer
+pub const PING: u32 = 8        // sent both ways when there is nothing else, so silence means trouble
+pub const FAIL: u32 = 9        // text of an error that ends the run
+pub const CANCEL: u32 = 10     // steps of epochs before this one need not be computed. Passed on at once, past
+                               // the lanes, as the ROLLBACK that starts the epoch waits its turn behind them
+pub const AHEAD: u32 = 11      // the nt tokens u32 at pos, as soon as stage 0 sends that step. Passed on at once like
+                               // CANCEL, as far as the last stage with an Engram layer, so that every such stage can
+                               // have its rows of the table read while the step is still in the layers before
+pub const RESTART: u32 = 12    // the run of this chat is over: position 0 of the next epoch. Goes round in order, with
+                               // the number of the run u64. With a single chat stage 0 begins the next run when it is back
+
+/// Numbers a stage adds to BYE: first and last layer, calls, steps, tokens of prompts, dropped steps, then in ns
+/// from first to last, at work, at work on one-token steps, waited in all, longest wait, gaps; how many gaps, calls with one-token steps, jobs. Then for one-token steps alone, how many and
+/// where their time went (relay.blood, Path), and how long the network thread waited for a core, how often it ran and for how long.
+pub const STATS: u64 = 15 + 5 + 7
+
+// Flags of STEP and RESULT. A dropped step still goes all the way round, without a body, so there is
+// one result for every step and their order never changes.
+pub const WANT_TOKEN: u32 = 1  // run the output head on the last token
+pub const WANT_DIGEST: u32 = 2 // and hash the final values
+pub const DROPPED: u32 = 4     // cancelled, not computed
+pub const WANT_ALL: u32 = 16   // with WANT_TOKEN: run the output head on every token, as those behind the first are guesses to check.
+                               // Only where one stage has all layers. Token and digest come for each, then PASS numbers u64
+pub const WANT_STATES: u32 = 8 // the result carries the states for the drafter; the last stage must own the tapped layers
+
+/// Behind the tokens of a check: ns its call took in the layers, tokens in that call, checks of the call whose results follow.
+pub const PASS: u64 = 3
+
+/// Bytes of a RESULT in front of the states.
+pub fn result_front(flags: u32, nt: u64) -> u64 { if (flags & WANT_ALL) != 0 { 16*nt + 8*PASS } else { 16 } }
+
+/// Bytes of a RESULT for nt tokens; state: those of one token's states (0 without WANT_STATES).
+pub fn result_size(flags: u32, nt: u64, state: u64) -> u64 {
+    if (flags & DROPPED) != 0 { 0 } else if (flags & WANT_STATES) != 0 { result_front(flags, nt) + nt*state } else { result_front(flags, nt) }
+}
+
+pub struct Head {
+    kind: u32
+    flags: u32
+    first: u64      // layer range of the sender
+    last: u64
+    epoch: u64
+    pos: u64
+    nt: u64
+    len: u64        // bytes of the body
+    chat: u64
+    wait: u64       // us this step has waited in front of busy stages so far
+}
+
+/// What both ends of every link must agree on.
+@derive(Copy)
+pub struct Run {
+    print: [u8; 32]
+    session: u64
+    layers: u64
+    first: u64
+    last: u64
+    max_pos: u64
+    keep: u64
+}
+
+/// A header; nt and chat below 65536.
+pub fn head(r: Run, kind: u32, flags: u32, chat: u64, epoch: u64, pos: u64, nt: u64, wait: u64, body: [u8]) -> std.bytes.Bytes {
+    let h = std.bytes.Bytes.with_capacity(HEAD)
+    h.push_u32_le(MAGIC)
+    h.push_u32_le(VERSION)
+    h.push_u32_le(kind)
+    h.push_u32_le(flags)
+    h.push_bytes(r.print[0..16])
+    h.push_u64_le(r.session)
+    h.push_u32_le(r.layers.to_u32())
+    h.push_u32_le(r.first.to_u32())
+    h.push_u32_le(r.last.to_u32())
+    h.push_u32_le((chat << 16 | nt).to_u32())
+    h.push_u64_le(epoch)
+    h.push_u64_le(pos)
+    h.push_u64_le(body.len())
+    h.push_u64_le(std.hash.xxh64(body, 0))
+    h.push_u32_le(std.num.min(wait, 0xffffffffu64).to_u32())
+    assert h.len() == HEAD
+    h
+}
+
+priv fn u32_at(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+
+/// The header, or why it cannot belong to this run.
+pub fn parse(r: Run, d: [u8]) -> std.Result<Head, str> {
+    if std.bytes.load_u32_le(d, 0) != MAGIC { return .Err("not a relay message (bad magic number)") }
+    if std.bytes.load_u32_le(d, 4) != VERSION { return .Err("relay version ${u32_at(d, 4)}, this side has $VERSION") }
+    for i in 0..16 {
+        if d[16 + i] != r.print[i] { return .Err("different model: its metadata does not match this side's file") }
+    }
+    if std.bytes.load_u64_le(d, 32) != r.session { return .Err("session ${std.bytes.load_u64_le(d, 32)}, this side runs session ${r.session}") }
+    if u32_at(d, 40) != r.layers { return .Err("a model of ${u32_at(d, 40)} layers, this side has ${r.layers}") }
+    if u32_at(d, 44) >= u32_at(d, 48) || u32_at(d, 48) > r.layers { return .Err("impossible layer range ${u32_at(d, 44)}-${u32_at(d, 48)}") }
+    .Ok(Head { kind: std.bytes.load_u32_le(d, 8), flags: std.bytes.load_u32_le(d, 12), first: u32_at(d, 44), last: u32_at(d, 48),
+               nt: u32_at(d, 52) & 65535, chat: u32_at(d, 52) >> 16, wait: u32_at(d, 88), epoch: std.bytes.load_u64_le(d, 56), pos: std.bytes.load_u64_le(d, 64),
+               len: std.bytes.load_u64_le(d, 72) })
+}
+
+pub fn body_ok(h: [u8], body: [u8]) -> bool { std.hash.xxh64(body, 0) == std.bytes.load_u64_le(h, 80) }
+
+// ---- links ----
+
+pub const DOWN: u32 = 0
+pub const GREETING: u32 = 1    // connected, HELLO or WELCOME not seen yet
+pub const UP: u32 = 2
+pub const CLOSED: u32 = 3      // ended in good order
+pub const GONE: u32 = 4        // lost
+
+pub struct Link {
+    fd: i32
+    state: u32
+    since: u64                      // when it connected
+    heard: u64                      // time of the last byte in
+    said: u64                       // time of the last message queued
+    h: std.bytes.Bytes              // header being read
+    body: std.bytes.Bytes           // body being read
+    tx: Vec<std.bytes.Bytes>        // waiting to go out, from tx[tx_first] on
+    tx_first: u64
+    tx_at: u64                      // bytes of tx[tx_first] already gone
+    marks: Vec<u64>                 // for each of tx: since when it waits, if that is to be counted; else 0
+    begun: u64                      // when the header being acted on was there; 0: it is not
+    out_ns: u64                     // of the marked ones, from their mark until the kernel had them
+    armed: bool                     // the poller also reports when it can be written
+    sent: u64
+    got: u64
+}
+
+pub fn Link.new() -> Link {
+    Link { fd: -1, state: DOWN, since: 0, heard: 0, said: 0, h: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(),
+           tx: [], tx_first: 0, tx_at: 0, marks: [], begun: 0, out_ns: 0, armed: false, sent: 0, got: 0 }
+}
+
+pub fn Link.start(mut l: Link, fd: i32, now: u64) {
+    let sent = l.sent
+    let got = l.got
+    let out_ns = l.out_ns
+    l = Link.new()
+    l.out_ns = out_ns
+    l.sent = sent
+    l.got = got
+    l.fd = fd
+    l.state = GREETING
+    l.since = now
+    l.heard = now
+    l.said = now
+}
+
+pub fn Link.idle(l: Link) -> bool { l.tx_first == l.tx.len() }
+
+pub fn Link.queue(mut l: Link, move part: std.bytes.Bytes, now: u64) {
+    if part.len() > 0 { l.tx.push(move part); l.marks.push(0) }
+    l.said = now
+}
+
+/// Counts how long the part queued last takes to leave, from now on.
+pub fn Link.mark(mut l: Link, now: u64) { if l.marks.len() > 0 { l.marks[l.marks.len() - 1] = now } }
+
+/// Hands the kernel what it takes without waiting. False when the connection is gone.
+pub fn Link.flush(mut l: Link) -> bool needs { std.sys.Net } {
+    let ok = true
+    let fd = std.os.from_raw(l.fd)
+    while l.tx_first < l.tx.len() {
+        let n: i64 = try { std.sys.Net.send_from(fd, l.tx[l.tx_first], l.tx_at)?.to_i64() } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { -1 } else { -2 },
+        }
+        if n == -2 { ok = false }
+        if n <= 0 { break }
+        l.sent += n.to_u64()
+        l.tx_at += n.to_u64()
+        if l.tx_at == l.tx[l.tx_first].len() {
+            l.tx[l.tx_first] = std.bytes.Bytes.new()
+            if l.marks[l.tx_first] > 0 { l.out_ns += std.perf.now_ns() - l.marks[l.tx_first] }
+            l.tx_first += 1
+            l.tx_at = 0
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if l.tx_first == l.tx.len() { l.tx = []; l.marks = []; l.tx_first = 0 }
+    ok
+}
+
+pub const MORE: i64 = -1       // nothing to read now
+pub const LOST: i64 = -2       // connection reset
+pub const END: i64 = 0         // the peer closed
+
+/// Reads up to want bytes in all into the header or the body. 1: complete.
+pub fn Link.fill(mut l: Link, into_body: bool, want: u64, now: u64) -> i64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(l.fd)
+    let out: i64 = 1
+    loop {
+        let have = if into_body { l.body.len() } else { l.h.len() }
+        if have >= want { break }
+        let n: i64 = try {
+            (if into_body { std.sys.Net.recv_upto(fd, mut l.body, want - have)? }
+             else { std.sys.Net.recv_upto(fd, mut l.h, want - have)? }).to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { MORE } else { LOST },
+        }
+        if n <= 0 { out = n; break }
+        l.got += n.to_u64()
+        l.heard = now
+    }
+    let _ = std.os.into_raw(move fd)
+    out
+}
+
+/// Bytes read of a message that is not complete.
+pub fn Link.partial(l: Link) -> u64 { l.h.len() + l.body.len() }
+
+pub fn Link.shut(mut l: Link, state: u32) needs { std.sys.Net } {
+    if l.fd >= 0 { std.sys.Net.close_quiet(move std.os.from_raw(l.fd)) }
+    l.fd = -1
+    l.state = state
+}

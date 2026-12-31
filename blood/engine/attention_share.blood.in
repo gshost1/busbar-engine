@@ -1,0 +1,219 @@
+// Appended to a private copy of ds.layer by attention_ab.py share. Times one lane's share of a pass of TEAM lanes.
+// All lanes exist. With a CPU for each the times are those of the team, its meetings included. With fewer CPUs than lanes the L3 groups take turns between two meetings on the CPUs of one, so a lane
+// has the work, the neighbours and the results of the others that it has in the whole team. Before each turn every CPU
+// reads other memory until nothing of the last turn is in a cache, as after the other parts of a token.
+pub struct Gate {
+    turns: Vec<std.sync.Barrier>            // [group] its lanes and the one that opens it; empty: every lane has a CPU
+    ready: Vec<std.sync.Barrier>            // [group]
+    came: Vec<std.sync.Atomic<u64>>         // [group]
+    on: Vec<std.sync.Atomic<u64>>           // [lane] phases so far + 1, 0 outside the timed part
+    since: Vec<std.sync.Atomic<u64>>
+    spent: Vec<std.sync.Atomic<u64>>        // [phase][lane]
+    junk: Vec<u64>
+    sums: std.sync.Atomic<u64>
+    per: u64
+    lanes: u64
+}
+priv const PHASES: u64 = 16
+
+pub fn Gate.none() -> Gate {
+    Gate { turns: [], ready: [], came: [], on: [], since: [], spent: [], junk: [], sums: std.sync.Atomic.new<u64>(0), per: 1, lanes: 0 }
+}
+
+pub fn Gate.new(lanes: u64, per: u64, own: bool) -> Gate {
+    let groups = lanes/per
+    Gate {
+        turns: [std.sync.Barrier.new(per + 1) for g in 0..(if own { 0 } else { groups })], ready: [std.sync.Barrier.new(per) for g in 0..groups],
+        came: [std.sync.Atomic.new<u64>(0) for g in 0..groups], on: [std.sync.Atomic.new<u64>(0) for i in 0..lanes],
+        since: [std.sync.Atomic.new<u64>(0) for i in 0..lanes], spent: [std.sync.Atomic.new<u64>(0) for i in 0..(PHASES*lanes)],
+        junk: [i for i in 0..((if own { lanes } else { per })*1572864)], sums: std.sync.Atomic.new<u64>(0), per, lanes,
+    }
+}
+
+@overflow(wrap)
+priv fn Gate.flush(g: Gate, lane: u64) {
+    // 12 MB for each lane of a group: more than two times its share of the L3, and its L2 12 times.
+    let part: u64 = 1572864
+    let from = (if g.turns.len() > 0 { lane % g.per } else { lane })*part
+    let sum: u64 = 0
+    let i = from
+    while i < from + part { sum += g.junk[i]; i += 8 }
+    let _ = g.sums.fetch_add(sum, .Relaxed)
+}
+
+priv fn Gate.start(g: Gate, sh: Shared, lane: u64) {
+    g.flush(lane)
+    let _ = g.ready[lane/g.per].wait()
+    if g.turns.len() == 0 { sh.tree.join(lane) }
+    g.since[lane].store(std.perf.now_ns(), .Relaxed)
+}
+
+/// All lanes have met. The first group starts, the others wait for their turn.
+pub fn Gate.begin(g: Gate, sh: Shared, lane: u64) {
+    g.on[lane].store(1, .Relaxed)
+    if g.turns.len() > 0 && lane >= g.per { let _ = g.turns[lane/g.per].wait() }
+    g.start(sh, lane)
+}
+
+priv fn Gate.stop(g: Gate, lane: u64) {
+    let now = std.perf.now_ns()
+    let phase = g.on[lane].load(.Relaxed) - 1
+    g.spent[phase*g.lanes + lane].store(now - g.since[lane].load(.Relaxed), .Relaxed)
+    g.on[lane].store(phase + 2, .Relaxed)
+}
+
+/// In place of a meeting. When every lane has a CPU it is the engine's own, and part of the time.
+pub fn Gate.meet(g: Gate, sh: Shared, lane: u64) {
+    if g.turns.len() == 0 { sh.tree.join(lane); return }
+    g.stop(lane)
+    let own = lane/g.per
+    if g.came[own].fetch_add(1, .AcqRel) + 1 == g.per {
+        g.came[own].store(0, .Relaxed)
+        let _ = g.turns[(own + 1) % g.turns.len()].wait()
+    }
+    let _ = g.turns[own].wait()
+    g.start(sh, lane)
+}
+
+/// Ends the timed part and gives the number of its phases.
+pub fn Gate.finish(g: Gate, sh: Shared, lane: u64) -> u64 {
+    g.stop(lane)
+    let phases = g.on[lane].load(.Relaxed) - 1
+    let own = lane/g.per
+    if g.turns.len() > 0 && g.came[own].fetch_add(1, .AcqRel) + 1 == g.per {
+        g.came[own].store(0, .Relaxed)
+        if own + 1 < g.turns.len() { let _ = g.turns[own + 1].wait() }
+    }
+    g.on[lane].store(0, .Relaxed)
+    let _ = sh.team.wait()
+    phases
+}
+
+/// The slowest lane of every phase, and the mean over lanes, added up over phases from..to.
+priv fn Gate.sum(g: Gate, from: u64, to: u64) -> (u64, u64) {
+    let slow: u64 = 0
+    let mean: u64 = 0
+    for p in from..to {
+        let top: u64 = 0
+        for i in 0..g.lanes { let v = g.spent[p*g.lanes + i].load(.Relaxed); mean += v; top = std.num.max(top, v) }
+        slow += top
+    }
+    (slow, mean/g.lanes)
+}
+
+/// Phases of the mix, the index and the attention.
+priv fn share_step(m: ds.Model, li: u64, sh: Shared, mut ln: Lane, at: [Spot], weights: ds.Tensor) -> [u64; 3] needs { std.sys.Stdio } {
+    let nt = at.len()
+    let dump: Vec<u8> = []
+//PREFIX
+    let fw = hp.rank + 3*hp.head + hp.idx_heads
+    let hw = hp.heads*hp.head
+    let qw = hw + hp.idx_heads*hp.idx_head
+    let split_query = true
+    let turns = [rope.turn(p.pos) for p in at]
+    if lane == 0 {
+        for t in 0..nt {
+            for i in 0..hw { put(sh.f, sh.qb + t*qw + i, if i%512 == 0 { 0.0 } else { ((i*7 + t)%19).to_f32()/8192.0 }) }
+            for i in hw..qw { put(sh.f, sh.qb + t*qw + i, ((i*13 + 5*t)%29).to_f32()/64.0 - 0.2) }
+            for h in 0..hp.idx_heads { put(sh.f, sh.front + t*fw + fw - hp.idx_heads + h, 1.0) }
+        }
+    }
+    let _ = sh.team.wait()
+    sh.takes.begin(sh, lane)
+    mix_rows(m, sh, lane, MIX_ATTN, ln.x[0..(nt*ds.HC*hp.n)], nt, weights)
+    let one = sh.takes.finish(sh, lane)
+    let mixed = if lane == 0 { sh.takes.sum(0, one) } else { (0u64, 0u64) }
+    let _ = sh.team.wait()
+    sh.takes.begin(sh, lane)
+//INDEX
+    let two = sh.takes.finish(sh, lane)
+    let index = if lane == 0 { sh.takes.sum(0, two) } else { (0u64, 0u64) }
+    let _ = sh.team.wait()
+    sh.takes.begin(sh, lane)
+//ATTENTION
+    let three = sh.takes.finish(sh, lane)
+    let att = if lane == 0 { sh.takes.sum(0, three) } else { (0u64, 0u64) }
+    let _ = sh.team.wait()
+    ln.work = move w
+    if lane == 0 {
+        std.sys.Stdio.write_out("{\"synthetic\":true,\"k\":$nt,\"layer\":$li,\"mix_ns\":${mixed.0},\"mix_mean_ns\":${mixed.1},\"index_ns\":${index.0},\"index_mean_ns\":${index.1},\"attention_ns\":${att.0},\"attention_mean_ns\":${att.1},") ?? ()
+    }
+    [mixed.0, index.0, att.0]
+}
+
+/// CPUS (by L3 group, as for --wide) LANES ROUNDS K,K,..: with fewer CPUs than lanes they are one group.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ds.pin.Placement } {
+        let args = std.os.args()
+        let lanes = std.num.parse_u64(args[1]) ?? 0
+        let rounds = std.num.parse_u64(args[2]) ?? 0
+        let sizes = [std.num.parse_u64(k) ?? 0 for k in args[3].split(",")]
+        assert lanes > 0 && rounds > 0 && std.tasks.Tasks.width() >= lanes
+        for k in sizes { assert k >= 1 && k <= 9 }
+        let cpus = [std.num.parse_u64(c) ?? 1024 for c in args[0].replace("/", ",").split(",")]
+        let own = cpus.len() == lanes
+        let per = if own { lanes } else { cpus.len() }
+        assert lanes % per == 0
+        let plan = args[0]
+        if !own {
+            plan = ""
+            for i in 0..lanes { plan = "$plan${if i == 0 { "" } else if i % per == 0 { "/" } else { "," }}$i" }
+        }
+        let hp = ds.Hp {
+            layers: 40, n: 5120, vocab: 1024, ff: 2304, experts: 384, heads: 64, head: 512, rank: 1280, groups: 8, out_rank: 1024, window: 128,
+            idx_heads: 32, idx_head: 128, idx_top: 512, cand_src: 20, cand_blocks: 2048, cand_block: 8, sinkhorn: 20, hc_eps: 1e-6, eps: 1e-20, rot: 64,
+            rope_base: 10000.0, comp_base: 160000.0, yarn_factor: 16.0, ctx_orig: 65536, beta_fast: 32.0, beta_slow: 1.0, weights_scale: 1.5,
+            gram: 4, hashes: 8, row_width: 256, pad: 2,
+        }
+        let none = ds.Tensor { at: 0, len: 0, kind: 0, cols: 0, rows: 0 }
+        let layers: Vec<ds.Layer> = []
+        let wiring: Vec<ds.Wiring> = []
+        for i in 0..40 {
+            let ratio: u64 = if i < 2 { 0 } else if i < 20 { 2 } else { 1 }
+            let kv_src: i64 = if i < 2 { -1 } else if i < 20 { (2 + 6*((i - 2)/6)).to_i64() } else { 20 }
+            let topk_src = if i < 20 { kv_src } else { (i/4*4).to_i64() }
+            wiring.push(ds.Wiring { ratio, kv_src, topk_src })
+            layers.push(ds.Layer { ratio, kv_src, topk_src, t: [none; 33], orders: [], engram: if i == 1 || i == 14 { 0 } else { -1 } })
+        }
+        let data = std.bytes.Bytes.new()
+        for i in 0..64 { data.push_u32_le(0) }
+        let mixing = ds.Tensor { at: data.len(), len: 2*ds.MIX*ds.HC*hp.n, kind: ds.BF16, cols: ds.HC*hp.n, rows: ds.MIX }
+        for i in 0..(ds.MIX*ds.HC*hp.n) { data.push_u16_le(ds.num.bf((i%251).to_f32()/256.0 - 0.5)) }
+        let m = ds.Model { hp, first: 0, last: 40, data, layers, wiring, packs: [], files: [], print: [0u8; 32], need: "", owned: 0, held: 0,
+            embd: none, out_norm: none, out: none, quick: [], head: ds.quick.FULL, engram_table: none,
+            engram_all: [], engram_mult: [], engram_offsets: [], engram_primes: [], engram_map: [] }
+        let sh = Shared.with_chats(m, lanes, 4200, 32, 1, 1)
+        sh.tree = experts.Tree.parse(plan, lanes, true, true)
+        assert sh.tree.cpus.len() == lanes
+        sh.takes = Gate.new(lanes, per, own)
+        // Made-up keys without order, so that scores do not tie and chosen rows lie apart.
+        let seed: u64 = 1
+        for i in 0..sh.comp.len() { seed = seed*48271 % 2147483647; sh.comp[i].store(ds.num.half((seed%2001).to_f32()/1000.0 - 1.0), .Relaxed) }
+        for i in 0..sh.raw.len() { seed = seed*48271 % 2147483647; sh.raw[i].store(ds.num.half((seed%2001).to_f32()/1000.0 - 1.0), .Relaxed) }
+        let ids = [i for i in 0..lanes]
+        let done = std.tasks.par_map(ids.view_of(), |id: u64| -> bool {
+            assert ds.pin.pin(cpus[id % cpus.len()])
+            let ln = Lane.new(m, sh, id, ds.dump.Probe.off())
+            for i in 0..ln.x.len() { ln.x[i] = (i%97).to_f32()/97.0 }
+            for round in 0..(rounds + 1) {
+                for k in sizes {
+                    let at = [Spot { chat: 0, pos: 4095 + t + 1 - k } for t in 0..k]
+                    for li in [2u64, 3, 20, 21, 24, 25, 28] {
+                        let _ = share_step(m, li, sh, mut ln, at, mixing)
+                        if id == 0 {
+                            let bits = std.bytes.Bytes.new()
+                            for i in 0..(k*512) { bits.push_u32_le(ln.sel[i].to_u32()) }
+                            let rows = std.hash.xxh64(bits.view_of(), 0)
+                            for i in 0..(k*64*512) { bits.push_u32_le(get(sh.f, sh.att + i).to_bits()) }
+                            for i in 0..(k*ds.MIX) { bits.push_u32_le(get(sh.f, sh.mix + i).to_bits()) }
+                            std.sys.Stdio.write_out("\"rows\":\"$rows\",\"bits\":\"${std.hash.xxh64(bits.view_of(), 0)}\",\"round\":$round}\n") ?? ()
+                        }
+                        let _ = sh.team.wait()
+                    }
+                }
+            }
+            true
+        })
+        if done.len() == lanes { 0 } else { 1 }
+    }
+}

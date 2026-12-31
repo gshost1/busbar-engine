@@ -1,0 +1,678 @@
+diff --git a/compiler/asm/native/gap.blood b/compiler/asm/native/gap.blood
+index 101f711..7d6d4b9 100644
+--- a/compiler/asm/native/gap.blood
++++ b/compiler/asm/native/gap.blood
+@@ -16,7 +16,7 @@ pub enum NativeInstGap {
+     LaneDotOperandShape, LaneDotResultShape, LaneMaddOperandShape, LaneMaddResultShape, LaneOp,
+     LanePlace, LaneResult, LaneStoreResult, LaneWidenOperandShape, LaneWidenResultShape,
+     MissingCast, MissingWaitValue, NonFloatMath, OwnerStoreSize, TestCheckScan,
+-    Elf64WriteRefused
++    Elf64WriteRefused, WideIsa
+ }
+ 
+ @derive(Copy, Eq)
+@@ -129,6 +129,7 @@ pub fn NativeInstGap.text(r: NativeInstGap) -> str {
+         .LaneOp => "lane operation"
+         .LanePlace => "lane place"
+         .LaneResult => "lane result"
++        .WideIsa => "perm2 and bfdot require LLVM with AVX512VBMI and AVX512BF16 respectively"
+         .LaneStoreResult => "lane store result"
+         .LaneWidenOperandShape => "lane widen operand shape"
+         .LaneWidenResultShape => "lane widen result shape"
+diff --git a/compiler/asm/native/intrinsics.blood b/compiler/asm/native/intrinsics.blood
+index 6220570..e780e28 100644
+--- a/compiler/asm/native/intrinsics.blood
++++ b/compiler/asm/native/intrinsics.blood
+@@ -407,7 +407,7 @@ priv fn NativeCode.movemask(mut c: NativeCode, at: i32, width: u64) {
+ fn NativeCode.lane_op(mut c: NativeCode, b: NativeBody, dst: Option<u32>, ty: u32, kind: LaneOpKind, args: Vec<u32>, place: Option<BirPlace>, bounds: Bounds) fails { NativeGap } {
+     let v = native_lanes(b, ty)?
+     let count: u64 = match kind {
+-        .Select | .Alignr | .Fma | .UDot | .SDot | .UsDot => 3
++        .Select | .Alignr | .Fma | .UDot | .SDot | .UsDot | .Perm2 | .BfDot => 3
+         .ReduceAdd | .PopCount | .Movemask | .WidenU8 | .WidenI8 => 1
+         .Load | .LoadSlice | .Store | .StoreSlice | .SatAdd | .SatSub | .Swizzle | .Madd | .Compress => 2
+     }
+@@ -424,6 +424,7 @@ fn NativeCode.lane_op(mut c: NativeCode, b: NativeBody, dst: Option<u32>, ty: u3
+     }
+     let .Some(d) = dst else { fail NativeGap.Inst(.LaneResult) }
+     match kind {
++        .Perm2 | .BfDot => fail NativeGap.Inst(.WideIsa)
+         .Store | .StoreSlice => fail NativeGap.Inst(.LaneStoreResult)
+         .Load | .LoadSlice => {
+             c.copy_from(b, d, .Ptr, 0)?
+diff --git a/compiler/bir/bir_ops_gen.blood b/compiler/bir/bir_ops_gen.blood
+index 85c376e..ec9063d 100644
+--- a/compiler/bir/bir_ops_gen.blood
++++ b/compiler/bir/bir_ops_gen.blood
+@@ -252,7 +252,7 @@ pub enum LayoutQuery { Size, Align, FieldOffset { @compiler.BirIds(role: "plain"
+ @derive(Eq, bind.Pack, Copy)
+ pub enum LaneOpKind {
+     Load, LoadSlice, Store, Movemask, Select, Swizzle, Alignr, Fma, SatAdd, SatSub, ReduceAdd, PopCount, StoreSlice,
+-    UDot, SDot, Madd, WidenU8, WidenI8, UsDot, Compress,
++    UDot, SDot, Madd, WidenU8, WidenI8, UsDot, Compress, Perm2, BfDot,
+ }
+ 
+ /// Whether this lane kind writes through a place, stated once so the verifier and the emitter
+@@ -264,7 +264,7 @@ pub fn LaneOpKind.stores_place(k: LaneOpKind) -> bool {
+         LaneOpKind.Load | LaneOpKind.LoadSlice | LaneOpKind.Movemask | LaneOpKind.Select | LaneOpKind.Swizzle
+         | LaneOpKind.Alignr | LaneOpKind.Fma | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.ReduceAdd
+         | LaneOpKind.PopCount | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8
+-        | LaneOpKind.WidenI8 | LaneOpKind.UsDot | LaneOpKind.Compress => false
++        | LaneOpKind.WidenI8 | .Perm2 | .BfDot | LaneOpKind.UsDot | LaneOpKind.Compress => false
+     }
+ }
+ 
+diff --git a/compiler/cfg/emit_bir_ops/intrinsics.blood b/compiler/cfg/emit_bir_ops/intrinsics.blood
+index ec05bf9..c73d90a 100644
+--- a/compiler/cfg/emit_bir_ops/intrinsics.blood
++++ b/compiler/cfg/emit_bir_ops/intrinsics.blood
+@@ -70,7 +70,7 @@ priv fn intr_family(row: blood.intrinsics.IntrinsicId) -> IntrFamily {
+         | blood.intrinsics.IntrinsicId.SimdStoreSlice | blood.intrinsics.IntrinsicId.SimdUdot
+         | blood.intrinsics.IntrinsicId.SimdSdot | blood.intrinsics.IntrinsicId.SimdMadd
+         | blood.intrinsics.IntrinsicId.SimdWidenU8 | blood.intrinsics.IntrinsicId.SimdWidenI8
+-        | blood.intrinsics.IntrinsicId.SimdUsdot | blood.intrinsics.IntrinsicId.SimdCompress => IntrFamily.Simd
++        | .SimdPerm2 | .SimdBfDot | blood.intrinsics.IntrinsicId.SimdUsdot | blood.intrinsics.IntrinsicId.SimdCompress => IntrFamily.Simd
+         blood.intrinsics.IntrinsicId.CellDropAt | blood.intrinsics.IntrinsicId.CellLoadAt | blood.intrinsics.IntrinsicId.CellStoreAt
+         | blood.intrinsics.IntrinsicId.ParkU32 | blood.intrinsics.IntrinsicId.RtAlloc
+         | blood.intrinsics.IntrinsicId.RtAtomicAddI64 | blood.intrinsics.IntrinsicId.RtAtomicLoadU64
+@@ -632,6 +632,12 @@ priv fn write_simd_intrinsic(env: WriteEnv, g: Cfg, dst: u32, row: blood.intrins
+         blood.intrinsics.IntrinsicId.SimdUsdot => {
+             compiler.BirOp.LaneOp { dst: Option.Some(dst), ty: dt, kind: compiler.LaneOpKind.UsDot, args: [write_arg(args[0])?, write_arg(args[1])?, write_arg(args[2])?], place: Option.None, bounds: compiler.Bounds.Proved }
+         }
++        blood.intrinsics.IntrinsicId.SimdPerm2 => {
++            compiler.BirOp.LaneOp { dst: Option.Some(dst), ty: dt, kind: compiler.LaneOpKind.Perm2, args: [write_arg(args[0])?, write_arg(args[1])?, write_arg(args[2])?], place: Option.None, bounds: compiler.Bounds.Proved }
++        }
++        blood.intrinsics.IntrinsicId.SimdBfDot => {
++            compiler.BirOp.LaneOp { dst: Option.Some(dst), ty: dt, kind: compiler.LaneOpKind.BfDot, args: [write_arg(args[0])?, write_arg(args[1])?, write_arg(args[2])?], place: Option.None, bounds: compiler.Bounds.Proved }
++        }
+         blood.intrinsics.IntrinsicId.SimdCompress => {
+             compiler.BirOp.LaneOp { dst: Option.Some(dst), ty: dt, kind: compiler.LaneOpKind.Compress, args: [write_arg(args[0])?, write_arg(args[1])?], place: Option.None, bounds: compiler.Bounds.Proved }
+         }
+diff --git a/compiler/check/contracts/requires.blood b/compiler/check/contracts/requires.blood
+index f5f25f4..127daef 100644
+--- a/compiler/check/contracts/requires.blood
++++ b/compiler/check/contracts/requires.blood
+@@ -15,7 +15,7 @@ pub fn predicate_read(op: str, context: PredicateContext) -> bool {
+         "simd_load" | "simd_load_slice" | "simd_lane" | "simd_movemask" | "simd_splat"
+         | "simd_select" | "simd_swizzle" | "simd_alignr" | "simd_fma" | "simd_sat_add"
+         | "simd_sat_sub" | "simd_reduce_add" | "simd_popcount" | "simd_from_array" | "simd_to_array"
+-        | "simd_udot" | "simd_sdot" | "simd_usdot" | "simd_compress" | "simd_madd" | "simd_widen_u8" | "simd_widen_i8" => true
++        | "simd_udot" | "simd_sdot" | "simd_usdot" | "simd_perm2" | "simd_bfdot" | "simd_compress" | "simd_madd" | "simd_widen_u8" | "simd_widen_i8" => true
+         "buf_slice" => !(context is PredicateContext.Guard)
+         _ => false
+     }
+diff --git a/compiler/check/sig/node/export.blood b/compiler/check/sig/node/export.blood
+index c7b56e8..c21128e 100644
+--- a/compiler/check/sig/node/export.blood
++++ b/compiler/check/sig/node/export.blood
+@@ -261,6 +261,17 @@ pub fn sn_intrinsic_types(intrinsic: Option<str>, params: Vec<blood.SigParam>, r
+                 && sn_simd_exact(types, ret, true, 32, 4)
+             if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_sdot\") requires `(simd<i32, 4>, simd<i8, 16>, simd<i8, 16>) -> simd<i32, 4>`") }
+         }
++        if id is .SimdPerm2 | .SimdBfDot {
++            let shape = if id is .SimdPerm2 { sn_simd_exact(types, ret, false, 8, 64) } else {
++                types.nodes[blood.Ordinal.index(ret)] is blood.TyNode.Simd { lane, width } && width == 16
++                    && types.nodes[blood.Ordinal.index(lane)].eq(blood.TyNode.Float { bits: 32 })
++            }
++            if !shape || params.len() != 3 || params[0].ty != ret
++                || !sn_simd_exact(types, params[1].ty, false, 8, 64)
++                || !sn_simd_exact(types, params[2].ty, false, 8, 64) {
++                fail sn_intrinsic_refusal(body, "wide operation requires matching accumulator and result, and two u8x64 operands")
++            }
++        }
+         if id is blood.intrinsics.IntrinsicId.SimdUsdot {
+             let ok = match sn_simd_shape(types, ret) {
+                 Option.Some((true, 32, w)) if w == 4 || w == 8 || w == 16 =>
+diff --git a/compiler/codec/tests/codec_function_tests.blood b/compiler/codec/tests/codec_function_tests.blood
+index 84f822c..1c4ae41 100644
+--- a/compiler/codec/tests/codec_function_tests.blood
++++ b/compiler/codec/tests/codec_function_tests.blood
+@@ -920,7 +920,7 @@ test "@inline(never) and @target_feature extension malformed forms are rejected"
+     let bad = fn_ext_func(false, 3u16, std.meta.OverflowMode.Default)
+     bad.export_name = Option<str>.Some { value: "sym" }
+     assert fn_put_rejects(fn_def_of(bad))
+-    assert fn_put_rejects(fn_def_of(fn_ext_func(false, 0x0010u16, std.meta.OverflowMode.Default)))
++    assert fn_put_rejects(fn_def_of(fn_ext_func(false, 0x0040u16, std.meta.OverflowMode.Default)))
+ }
+ 
+ /// An `@inline(never)` method followed immediately by a 71-character sibling decodes both cleanly.
+diff --git a/compiler/codegen/simd_target.blood b/compiler/codegen/simd_target.blood
+index d1af734..3b2b908 100644
+--- a/compiler/codegen/simd_target.blood
++++ b/compiler/codegen/simd_target.blood
+@@ -88,6 +88,8 @@ priv struct X86SimdState {
+     priv avx512vl: bool = false
+     priv avx512vbmi2: bool = false
+     priv avx512vnni: bool = false
++    priv avx512vbmi: bool = false
++    priv avx512bf16: bool = false
+     priv avx512bitalg: bool = false
+     priv pclmul: bool = false
+     priv pclmul_off: bool = false
+@@ -261,6 +263,7 @@ priv fn x86_cpu_init_state(cpu: str) -> X86SimdState {
+         soft_float: false,
+         evex512_off: false,
+     }
++    st.avx512bf16 = cpu == "znver4" || cpu == "znver5" || cpu == "sapphirerapids" || cpu == "emeraldrapids"
+     match cpu {
+         "core2" => { st.sse41 = false; st.sse42 = false }
+         "penryn" => st.sse42 = false
+@@ -271,7 +274,7 @@ priv fn x86_cpu_init_state(cpu: str) -> X86SimdState {
+             | "icelake-client" | "icelake-server" | "tigerlake" | "rocketlake"
+             | "sapphirerapids" | "emeraldrapids"
+             | "graniterapids" | "graniterapids-d" => {
+-            st.avx512vbmi2 = true; st.avx512vnni = true; st.avx512bitalg = true
++            st.avx512vbmi = true; st.avx512vbmi2 = true; st.avx512vnni = true; st.avx512bitalg = true
+         }
+         _ => ()
+     }
+@@ -286,6 +289,7 @@ priv fn x86_enable_avx512f(mut st: X86SimdState) {
+ 
+ priv fn x86_clear_avx512(mut st: X86SimdState) {
+     st.avx512f = false; st.avx512bw = false; st.avx512dq = false; st.avx512cd = false
++    st.avx512vbmi = false; st.avx512bf16 = false
+     st.avx512vl = false; st.avx512vbmi2 = false; st.avx512vnni = false; st.avx512bitalg = false
+ }
+ 
+@@ -325,6 +329,8 @@ priv fn x86_apply_feature(mut st: X86SimdState, feat: str, toggle: FeatureToggle
+             "avx512vl" => { x86_enable_avx512f(mut st); st.avx512vl = true }
+             "avx512vnni" => { x86_enable_avx512f(mut st); st.avx512vnni = true }
+             "avx512vbmi2" => { x86_enable_avx512f(mut st); st.avx512bw = true; st.avx512vbmi2 = true }
++            "avx512vbmi" => { x86_enable_avx512f(mut st); st.avx512bw = true; st.avx512vbmi = true }
++            "avx512bf16" => { x86_enable_avx512f(mut st); st.avx512bf16 = true }
+             "avx512bitalg" => { x86_enable_avx512f(mut st); st.avx512bw = true; st.avx512bitalg = true }
+             "pclmul" => { st.pclmul = true; st.pclmul_off = false }
+             "soft-float" => st.soft_float = true
+@@ -349,12 +355,14 @@ priv fn x86_apply_feature(mut st: X86SimdState, feat: str, toggle: FeatureToggle
+             "fma" => { st.fma = false; x86_clear_avx512(mut st) }
+             "avx2" => { st.avx2 = false; x86_clear_avx512(mut st) }
+             "avx512f" => x86_clear_avx512(mut st)
+-            "avx512bw" => { st.avx512bw = false; st.avx512vbmi2 = false; st.avx512bitalg = false }
++            "avx512bw" => { st.avx512bw = false; st.avx512vbmi = false; st.avx512vbmi2 = false; st.avx512bitalg = false }
+             "avx512dq" => st.avx512dq = false
+             "avx512cd" => st.avx512cd = false
+             "avx512vl" => st.avx512vl = false
+             "avx512vbmi2" => st.avx512vbmi2 = false
+             "avx512vnni" => st.avx512vnni = false
++            "avx512vbmi" => st.avx512vbmi = false
++            "avx512bf16" => st.avx512bf16 = false
+             "avx512bitalg" => st.avx512bitalg = false
+             "pclmul" => { st.pclmul = false; st.pclmul_off = true }
+             "soft-float" => st.soft_float = false
+@@ -431,7 +439,7 @@ priv fn x86_is_known_feature(feat: str) -> bool {
+         "sse" | "sse2" | "sse3" | "ssse3" | "sse4.1" | "sse4.2"
+             | "avx" | "f16c" | "fma" | "avx2" | "avx512f" | "avx512bw"
+             | "avx512dq" | "avx512cd" | "avx512vl" | "avx512vbmi2"
+-            | "avx512vnni" | "avx512bitalg"
++            | "avx512vnni" | "avx512bitalg" | "avx512vbmi" | "avx512bf16"
+             | "aes" | "sha" | "pclmul" | "evex512" => true
+         _ => false
+     }
+@@ -1126,15 +1134,19 @@ pub const TARGET_FEATURE_AVX512_V4: u16 = 1u16
+ pub const TARGET_FEATURE_AVX512_VNNI: u16 = 2u16
+ pub const TARGET_FEATURE_AVX512_VBMI2: u16 = 4u16
+ pub const TARGET_FEATURE_AVX512_BITALG: u16 = 8u16
+-pub const TARGET_FEATURE_ALL_MASK: u16 = 0x000Fu16
++pub const TARGET_FEATURE_AVX512_VBMI: u16 = 16u16
++pub const TARGET_FEATURE_AVX512_BF16: u16 = 32u16
++pub const TARGET_FEATURE_ALL_MASK: u16 = 0x003Fu16
+ 
+ pub struct TargetFeatureWord { bit: u16, name: str, llvm_features: str }
+ 
+ /// `+evex512` stays on `avx512_v4` for LLVM 18-21 parity (512-bit EVEX lowering on `x86-64-v3`; accepted by LLVM 23).
+-pub const TARGET_FEATURE_WORDS: [TargetFeatureWord; 4] = [
++pub const TARGET_FEATURE_WORDS: [TargetFeatureWord; 6] = [
+     TargetFeatureWord { bit: TARGET_FEATURE_AVX512_V4, name: "avx512_v4", llvm_features: "+avx512f,+avx512bw,+avx512dq,+avx512cd,+avx512vl,+evex512" },
+     TargetFeatureWord { bit: TARGET_FEATURE_AVX512_VNNI, name: "avx512_vnni", llvm_features: "+avx512vnni" },
+     TargetFeatureWord { bit: TARGET_FEATURE_AVX512_VBMI2, name: "avx512_vbmi2", llvm_features: "+avx512vbmi2" },
++    TargetFeatureWord { bit: TARGET_FEATURE_AVX512_VBMI, name: "avx512_vbmi", llvm_features: "+avx512vbmi" },
++    TargetFeatureWord { bit: TARGET_FEATURE_AVX512_BF16, name: "avx512_bf16", llvm_features: "+avx512bf16" },
+     TargetFeatureWord { bit: TARGET_FEATURE_AVX512_BITALG, name: "avx512_bitalg", llvm_features: "+avx512bitalg" },
+ ]
+ 
+@@ -1163,6 +1175,8 @@ pub fn x86_cpu_has_mask_allowed(target: LlvmTarget, attrs: TargetCpuAttrs, simd_
+     let mask = TARGET_FEATURE_AVX512_V4
+     if st.avx512vnni { mask |= TARGET_FEATURE_AVX512_VNNI }
+     if st.avx512vbmi2 { mask |= TARGET_FEATURE_AVX512_VBMI2 }
++    if st.avx512vbmi { mask |= TARGET_FEATURE_AVX512_VBMI }
++    if st.avx512bf16 { mask |= TARGET_FEATURE_AVX512_BF16 }
+     if st.avx512bitalg { mask |= TARGET_FEATURE_AVX512_BITALG }
+     mask
+ }
+diff --git a/compiler/eval/interp_simd.blood b/compiler/eval/interp_simd.blood
+index 298ddb7..1fa4d13 100644
+--- a/compiler/eval/interp_simd.blood
++++ b/compiler/eval/interp_simd.blood
+@@ -513,6 +513,7 @@ priv fn eval_lane_op(m: compiler.BirModule, dst: Option<u32>, ty: u32, kind: com
+             }
+             eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+         }
++        .Perm2 | .BfDot => fail Gap { what: "wide permute and BF16 dot require LLVM with AVX512VBMI and AVX512BF16 respectively" }
+         compiler.LaneOpKind.UsDot => {
+             let Option.Some(d) = dst else { fail Gap { what: "lane usdot missing dst" } }
+             let di = eval_at(f, d)?
+diff --git a/compiler/ir/intrinsics.blood b/compiler/ir/intrinsics.blood
+index 381378b..42c1f8f 100644
+--- a/compiler/ir/intrinsics.blood
++++ b/compiler/ir/intrinsics.blood
+@@ -263,6 +263,7 @@ pub enum IntrinsicId {
+     /// to `OffsetOf<T>(field_idx: u64)` so CFG operands match `Slot.Index` / `Want.Index`. Appended
+     /// after `VolatileStoreAt` so existing `IntrinsicId` wire ordinals stay unchanged.
+     OffsetOf,
++    SimdPerm2, SimdBfDot,
+ }
+ 
+ pub struct Row {
+@@ -483,6 +484,8 @@ priv const ROW_CARRYING_ADD: Row = Row { id: IntrinsicId.CarryingAdd, total: tru
+ priv const ROW_BORROWING_SUB: Row = Row { id: IntrinsicId.BorrowingSub, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView, Slot.AnyView], types: [Want.Uint, Want.Uint, Want.Bool], ret: Want.AtomFlag }
+ priv const ROW_VOLATILE_ZERO_SLICE: Row = Row { id: IntrinsicId.VolatileZeroSlice, total: true, deterministic: true, result: Slot.Unit, args: [Slot.BufWrite], writes_elements: true, types: [Want.Slice], ret: Want.Unit }
+ priv const ROW_SIMD_USDOT: Row = Row { id: IntrinsicId.SimdUsdot, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView, Slot.AnyView], types: [Want.SimdAny, Want.SimdAny, Want.SimdAny], ret: Want.SimdAny }
++priv const ROW_SIMD_PERM2: Row = Row { id: IntrinsicId.SimdPerm2, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView, Slot.AnyView], types: [Want.SimdAny, Want.SimdAny, Want.SimdAny], ret: Want.SimdAny }
++priv const ROW_SIMD_BFDOT: Row = Row { id: IntrinsicId.SimdBfDot, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView, Slot.AnyView], types: [Want.SimdAny, Want.SimdAny, Want.SimdAny], ret: Want.SimdAny }
+ priv const ROW_SIMD_COMPRESS: Row = Row { id: IntrinsicId.SimdCompress, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView], types: [Want.Simd, Want.SimdMask], ret: Want.Simd }
+ priv const ROW_UNWIND_BEGIN: Row = Row { id: IntrinsicId.UnwindBegin, total: true, deterministic: true, result: Slot.Absent, args: [], types: [], ret: Want.IWord { bits: 32 } }
+ priv const ROW_UNWIND_END: Row = Row { id: IntrinsicId.UnwindEnd, total: true, deterministic: true, result: Slot.Unit, args: [Slot.AnyView], types: [Want.IWord { bits: 32 }], ret: Want.Unit }
+@@ -496,7 +499,7 @@ priv const ROW_VOLATILE_LOAD_AT: Row = Row { id: .VolatileLoadAt, total: false,
+ priv const ROW_VOLATILE_STORE_AT: Row = Row { id: .VolatileStoreAt, total: false, deterministic: false, result: .Absent, args: [.AnyView, .AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Index, .Uint], ret: .Unit }
+ priv const ROW_OFFSET_OF: Row = Row { id: .OffsetOf, total: true, deterministic: true, result: .Index, args: [.Index], transient: true, target_abi: true, types: [.Index], ret: .Index }
+ 
+-pub const ROWS: [Row; 172] = [
++pub const ROWS: [Row; 174] = [
+     ROW_SIZE_OF, ROW_ALIGN_OF, ROW_ATOMIC_ADDR, ROW_ATOMIC_COMPARE_EXCHANGE, ROW_ATOMIC_COMPARE_EXCHANGE_AT, ROW_ATOMIC_FENCE,
+     ROW_ATOMIC_FETCH_ADD, ROW_ATOMIC_FETCH_ADD_AT, ROW_ATOMIC_FETCH_AND, ROW_ATOMIC_FETCH_AND_AT, ROW_ATOMIC_FETCH_OR, ROW_ATOMIC_FETCH_OR_AT,
+     ROW_ATOMIC_FETCH_SUB, ROW_ATOMIC_FETCH_SUB_AT, ROW_ATOMIC_INTO_INNER, ROW_ATOMIC_LOAD, ROW_ATOMIC_LOAD_AT, ROW_ATOMIC_STORE,
+@@ -529,7 +532,7 @@ pub const ROWS: [Row; 172] = [
+     ROW_CPU_HAS, ROW_INTERRUPT_TAKE,
+     ROW_BUF_PUSH_WITHIN_CAP, ROW_SLICE_SPLIT_AT_MUT,
+     ROW_VOLATILE_LOAD_AT, ROW_VOLATILE_STORE_AT,
+-    ROW_OFFSET_OF,
++    ROW_OFFSET_OF, ROW_SIMD_PERM2, ROW_SIMD_BFDOT,
+ ]
+ 
+ /// Packed copy metadata word per intrinsic row, derived at compile time from `ROWS` so
+@@ -547,11 +550,11 @@ priv const META_TOTAL: u64 = 1 << 8
+ priv const META_DETERMINISTIC: u64 = 1 << 9
+ priv const META_TARGET_ABI: u64 = 1 << 10
+ 
+-priv const ROW_META: [u64; 172] = {
+-    let out: [u64; 172] = [0; 172]
++priv const ROW_META: [u64; 174] = {
++    let out: [u64; 174] = [0; 174]
+     let rows = ROWS
+     let _ = out[if rows.len == out.len { 0 } else { out.len }]
+-    for k in 0..172 {
++    for k in 0..174 {
+         let r = rows[k]
+         let argc = r.args.len()
+         let _ = out[if argc <= 10 { 0 } else { out.len }]
+@@ -581,8 +584,8 @@ priv const ROW_META: [u64; 172] = {
+ 
+ /// Pure copy 1-byte ordinal-to-id table derived at compile time from `ROWS`, so `from_ordinal`
+ /// reads `.rodata` directly without copying or retaining the non-copy `ROWS` array.
+-priv const ROW_IDS: [IntrinsicId; 172] = {
+-    let out: [IntrinsicId; 172] = [.SizeOf; 172]
++priv const ROW_IDS: [IntrinsicId; 174] = {
++    let out: [IntrinsicId; 174] = [.SizeOf; 174]
+     let rows = ROWS
+     let _ = out[if rows.len == out.len { 0 } else { out.len }]
+     for k in 0..out.len {
+@@ -666,6 +669,7 @@ pub fn row_at(id: IntrinsicId) -> Row {
+         IntrinsicId.RtBindBorrow => ROW_RT_BIND_BORROW,
+         IntrinsicId.CarryingAdd => ROW_CARRYING_ADD, IntrinsicId.BorrowingSub => ROW_BORROWING_SUB,
+         IntrinsicId.VolatileZeroSlice => ROW_VOLATILE_ZERO_SLICE,
++        .SimdPerm2 => ROW_SIMD_PERM2, .SimdBfDot => ROW_SIMD_BFDOT,
+         IntrinsicId.SimdUsdot => ROW_SIMD_USDOT, IntrinsicId.SimdCompress => ROW_SIMD_COMPRESS,
+         IntrinsicId.UnwindBegin => ROW_UNWIND_BEGIN, IntrinsicId.UnwindEnd => ROW_UNWIND_END,
+         IntrinsicId.CpuHas => ROW_CPU_HAS, IntrinsicId.InterruptTake => ROW_INTERRUPT_TAKE,
+@@ -758,6 +762,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
+         },
+         10 => match text {
+             "buf_filled" => Option.Some(IntrinsicId.BufFilled), "heap_bytes" => Option.Some(IntrinsicId.HeapBytes), "rt_load_u8" => Option.Some(IntrinsicId.RtLoadU8),
++            "simd_perm2" => .Some(.SimdPerm2), "simd_bfdot" => .Some(.SimdBfDot),
+             "rt_memmove" => Option.Some(IntrinsicId.RtMemmove), "simd_splat" => Option.Some(IntrinsicId.SimdSplat), "simd_store" => Option.Some(IntrinsicId.SimdStore), "simd_usdot" => Option.Some(IntrinsicId.SimdUsdot),
+             "slice_swap" => Option.Some(IntrinsicId.SliceSwap), "str_concat" => Option.Some(IntrinsicId.StrConcat),
+             "swap_bytes" => Option.Some(IntrinsicId.SwapBytes), "test_check" => Option.Some(IntrinsicId.TestCheck),
+diff --git a/compiler/llvm/body/effects.blood b/compiler/llvm/body/effects.blood
+index 6c367da..f19454e 100644
+--- a/compiler/llvm/body/effects.blood
++++ b/compiler/llvm/body/effects.blood
+@@ -662,7 +662,7 @@ pub fn op_memory_class(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: Fn
+             LaneOpKind.Movemask | LaneOpKind.Select | LaneOpKind.Swizzle | LaneOpKind.Fma
+             | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.ReduceAdd | LaneOpKind.PopCount
+             | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8
+-            | LaneOpKind.WidenI8 | LaneOpKind.UsDot | LaneOpKind.Compress => FnMemory.None
++            | LaneOpKind.WidenI8 | .Perm2 | .BfDot | LaneOpKind.UsDot | LaneOpKind.Compress => FnMemory.None
+         }
+         BirOp.StrConst { .. } | BirOp.StrLen { .. } | BirOp.StrEq { .. } | BirOp.ExtractEnumTag { .. }
+         | BirOp.RtLoadU8 { .. } | BirOp.RtLoadU64 { .. } | BirOp.RtStrParts { .. } | BirOp.RtJobParts { .. } => FnMemory.Reads
+diff --git a/compiler/llvm/cpu_features_tests.blood b/compiler/llvm/cpu_features_tests.blood
+index 109e78b..b665515 100644
+--- a/compiler/llvm/cpu_features_tests.blood
++++ b/compiler/llvm/cpu_features_tests.blood
+@@ -191,26 +191,28 @@ test "TARGET_FEATURE_WORDS and x86_cpu_has_mask_allowed map allowed runtime CPU
+     assert TARGET_FEATURE_AVX512_VNNI == 2u16
+     assert TARGET_FEATURE_AVX512_VBMI2 == 4u16
+     assert TARGET_FEATURE_AVX512_BITALG == 8u16
+-    assert TARGET_FEATURE_ALL_MASK == 0x000Fu16
+-    assert TARGET_FEATURE_WORDS.len == 4u64
++    assert TARGET_FEATURE_ALL_MASK == 0x003Fu16
++    assert TARGET_FEATURE_WORDS.len == 6u64
+     assert TARGET_FEATURE_WORDS[0].bit == TARGET_FEATURE_AVX512_V4 && TARGET_FEATURE_WORDS[0].name == "avx512_v4"
+     assert TARGET_FEATURE_WORDS[0].llvm_features == "+avx512f,+avx512bw,+avx512dq,+avx512cd,+avx512vl,+evex512"
+     assert TARGET_FEATURE_WORDS[1].bit == TARGET_FEATURE_AVX512_VNNI && TARGET_FEATURE_WORDS[1].name == "avx512_vnni"
+     assert TARGET_FEATURE_WORDS[1].llvm_features == "+avx512vnni"
+     assert TARGET_FEATURE_WORDS[2].bit == TARGET_FEATURE_AVX512_VBMI2 && TARGET_FEATURE_WORDS[2].name == "avx512_vbmi2"
+     assert TARGET_FEATURE_WORDS[2].llvm_features == "+avx512vbmi2"
+-    assert TARGET_FEATURE_WORDS[3].bit == TARGET_FEATURE_AVX512_BITALG && TARGET_FEATURE_WORDS[3].name == "avx512_bitalg"
+-    assert TARGET_FEATURE_WORDS[3].llvm_features == "+avx512bitalg"
++    assert TARGET_FEATURE_WORDS[5].bit == TARGET_FEATURE_AVX512_BITALG && TARGET_FEATURE_WORDS[5].name == "avx512_bitalg"
++    assert TARGET_FEATURE_WORDS[5].llvm_features == "+avx512bitalg"
++    assert TARGET_FEATURE_WORDS[3].llvm_features == "+avx512vbmi"
++    assert TARGET_FEATURE_WORDS[4].llvm_features == "+avx512bf16"
+ 
+     let lx = LlvmTarget.X86_64Linux
+     let mac = LlvmTarget.X86_64MacOs
+     let win = LlvmTarget.X86_64Windows
+     let v3 = TargetCpuAttrs { cpu: "x86-64-v3", features: "" }
+-    assert x86_cpu_has_mask_allowed(lx, v3, SimdIsa.X86Avx2) == 0x000Fu16
+-    assert x86_cpu_has_mask_allowed(lx, v3, SimdIsa.X86Avx512Bw) == 0x000Fu16
++    assert x86_cpu_has_mask_allowed(lx, v3, SimdIsa.X86Avx2) == 0x003Fu16
++    assert x86_cpu_has_mask_allowed(lx, v3, SimdIsa.X86Avx512Bw) == 0x003Fu16
+     assert x86_cpu_has_mask_allowed(mac, v3, SimdIsa.X86Avx2) == 0u16
+     assert x86_cpu_has_mask_allowed(mac, v3, SimdIsa.X86Avx512Bw) == 0u16
+-    assert x86_cpu_has_mask_allowed(win, v3, SimdIsa.X86Avx2) == 0x000Fu16
++    assert x86_cpu_has_mask_allowed(win, v3, SimdIsa.X86Avx2) == 0x003Fu16
+     assert x86_cpu_has_mask_allowed(lx, v3, SimdIsa.Generic) == 0u16
+     assert x86_cpu_has_mask_allowed(lx, v3, SimdIsa.X86Ssse3) == 0u16
+     assert x86_cpu_has_mask_allowed(LlvmTarget.Aarch64Linux, TargetCpuAttrs { cpu: "generic", features: "" }, SimdIsa.Neon) == 0u16
+@@ -226,10 +228,10 @@ test "TARGET_FEATURE_WORDS and x86_cpu_has_mask_allowed map allowed runtime CPU
+     assert x86_cpu_has_mask_allowed(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-x87,-mmx,-sse" }, SimdIsa.X86Avx2) == 0u16
+     assert x86_cpu_has_mask_allowed(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx2" }, SimdIsa.X86Avx2) == 0u16
+     assert x86_cpu_has_mask_allowed(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-fma" }, SimdIsa.X86Avx2) == 0u16
+-    assert x86_cpu_has_mask_allowed(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx512vnni" }, SimdIsa.X86Avx2) == 0x000Du16
+-    assert x86_cpu_has_mask_allowed(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx512vbmi2" }, SimdIsa.X86Avx2) == 0x000Bu16
+-    assert x86_cpu_has_mask_allowed(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx512bitalg" }, SimdIsa.X86Avx2) == 0x0007u16
+-    assert x86_cpu_has_mask_allowed(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx512vnni,+avx512vnni" }, SimdIsa.X86Avx2) == 0x000Fu16
++    assert x86_cpu_has_mask_allowed(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx512vnni" }, SimdIsa.X86Avx2) == 0x003Du16
++    assert x86_cpu_has_mask_allowed(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx512vbmi2" }, SimdIsa.X86Avx2) == 0x003Bu16
++    assert x86_cpu_has_mask_allowed(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx512bitalg" }, SimdIsa.X86Avx2) == 0x0037u16
++    assert x86_cpu_has_mask_allowed(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx512vnni,+avx512vnni" }, SimdIsa.X86Avx2) == 0x003Fu16
+     assert x86_cpu_has_mask_allowed(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx512f,+avx512f" }, SimdIsa.X86Avx2) == 0u16
+ }
+ 
+@@ -284,7 +286,7 @@ test "CpuHas constant masks fold against allowed bits and dynamic masks mask bef
+     let x64 = "x86_64-unknown-linux-gnu"
+     let v3 = TargetCpuAttrs { cpu: "x86-64-v3", features: "" }
+     cf_expect_probe_free(cf_fold_ir(0xC111u64, x64, v3, SimdIsa.X86Avx2, 0u64)?)
+-    cf_expect_probe_free(cf_fold_ir(0xC112u64, x64, v3, SimdIsa.X86Avx2, 0x0010u64)?)
++    cf_expect_probe_free(cf_fold_ir(0xC112u64, x64, v3, SimdIsa.X86Avx2, 0x0040u64)?)
+     let novnni = TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx512vnni" }
+     cf_expect_probe_free(cf_fold_ir(0xC113u64, x64, novnni, SimdIsa.X86Avx2, 2u64)?)
+     cf_expect_probe_free(cf_fold_ir(0xC114u64, x64, novnni, SimdIsa.X86Avx2, 3u64)?)
+@@ -296,14 +298,14 @@ test "CpuHas constant masks fold against allowed bits and dynamic masks mask bef
+     du.target_attrs = v3.clone()
+     du.simd_isa = SimdIsa.X86Avx2
+     let dyn_ir = emit_fn_unit(du)?
+-    cf_expect_dyn_mask_cpuhas(dyn_ir, 0xC116u64, 15u64)
++    cf_expect_dyn_mask_cpuhas(dyn_ir, 0xC116u64, 63u64)
+     assert cf_has_probe(dyn_ir)
+ 
+     let dv = ir_probe_unit(cf_dyn_wire(0xC117u64), [])?
+     dv.target_attrs = novnni
+     dv.simd_isa = SimdIsa.X86Avx2
+     let dv_ir = emit_fn_unit(dv)?
+-    cf_expect_dyn_mask_cpuhas(dv_ir, 0xC117u64, 13u64)
++    cf_expect_dyn_mask_cpuhas(dv_ir, 0xC117u64, 61u64)
+     assert cf_has_probe(dv_ir)
+ 
+     assert !dyn_ir.contains("= or i1 false, false")
+@@ -317,7 +319,7 @@ test "CpuHas constant masks fold against allowed bits and dynamic masks mask bef
+ test "CpuHas LoadConstDef constant masks fold and emit the constant-mask probe" {
+     let x64 = "x86_64-unknown-linux-gnu"
+     let v3 = TargetCpuAttrs { cpu: "x86-64-v3", features: "" }
+-    cf_expect_probe_free(cf_const_def_ir(0xC121u64, x64, v3.clone(), SimdIsa.X86Avx2, 0x0010u64, true)?)
++    cf_expect_probe_free(cf_const_def_ir(0xC121u64, x64, v3.clone(), SimdIsa.X86Avx2, 0x0040u64, true)?)
+     cf_expect_probe_free(cf_const_def_ir(0xC122u64, x64, v3.clone(), SimdIsa.X86Avx2, 0u64, true)?)
+     let keep = cf_const_def_ir(0xC123u64, x64, v3.clone(), SimdIsa.X86Avx2, 0x0001u64, true)?
+     assert cf_has_probe(keep)
+@@ -325,9 +327,9 @@ test "CpuHas LoadConstDef constant masks fold and emit the constant-mask probe"
+     assert !keep.contains("zext i16 ")
+     let non_static = cf_const_def_ir(0xC124u64, x64, v3.clone(), SimdIsa.X86Avx2, 1u64, false)?
+     assert cf_has_probe(non_static)
+-    cf_expect_dyn_mask_cpuhas(non_static, 0xC124u64, 15u64)
++    cf_expect_dyn_mask_cpuhas(non_static, 0xC124u64, 63u64)
+     assert !non_static.contains("= or i1 false, false")
+-    cf_expect_probe_free(cf_cross_block_ir(0xC125u64, x64, v3.clone(), SimdIsa.X86Avx2, 0x0010u64)?)
++    cf_expect_probe_free(cf_cross_block_ir(0xC125u64, x64, v3.clone(), SimdIsa.X86Avx2, 0x0040u64)?)
+     cf_expect_probe_free(cf_cross_block_ir(0xC126u64, x64, v3.clone(), SimdIsa.X86Avx2, 0u64)?)
+     let cross_keep = cf_cross_block_ir(0xC127u64, x64, v3, SimdIsa.X86Avx2, 2u64)?
+     assert cf_has_probe(cross_keep)
+@@ -373,12 +375,12 @@ test "clang compiles CpuHas x86-64-v3 probe IR and host execution matches cpu_su
+         let linux_asm = simd_compile_asm(cc, "cpu_features_linux_const_v3", linux_triple, ["-O3", "-march=x86-64-v3"], linux_const.clone())?
+         assert linux_asm.contains("cpuid") && linux_asm.contains("xgetbv")
+         let _ = simd_compile_asm(cc, "cpu_features_linux_const_v3_o0", linux_triple, ["-O0", "-march=x86-64-v3"], linux_const)?
+-        let win_fold = cf_fold_ir(0xC0E8u64, win_triple, v3.clone(), SimdIsa.X86Avx2, 0x0010u64)?
++        let win_fold = cf_fold_ir(0xC0E8u64, win_triple, v3.clone(), SimdIsa.X86Avx2, 0x0040u64)?
+         cf_expect_probe_free(win_fold.clone())
+         ir_judge(cc, "cpu_features_win_fold", "target triple = \"$win_triple\"\n${win_fold.clone()}")?
+         let win_fold_asm = simd_compile_asm(cc, "cpu_features_win_fold_asm", win_triple, ["-O3"], win_fold)?
+         assert !win_fold_asm.contains("cpuid") && !win_fold_asm.contains("xgetbv")
+-        let linux_fold = cf_fold_ir(0xC0E9u64, linux_triple, v3.clone(), SimdIsa.X86Avx2, 0x0010u64)?
++        let linux_fold = cf_fold_ir(0xC0E9u64, linux_triple, v3.clone(), SimdIsa.X86Avx2, 0x0040u64)?
+         cf_expect_probe_free(linux_fold.clone())
+         ir_judge(cc, "cpu_features_linux_fold", "target triple = \"$linux_triple\"\n${linux_fold.clone()}")?
+         let linux_fold_asm = simd_compile_asm(cc, "cpu_features_linux_fold_asm", linux_triple, ["-O3"], linux_fold)?
+@@ -418,7 +420,7 @@ test "clang compiles CpuHas x86-64-v3 probe IR and host execution matches cpu_su
+         c_src.push("  __builtin_cpu_init();\n")
+         c_src.push("  if (!__builtin_cpu_supports(\"x86-64-v3\")) return 0;\n")
+         c_src.push("  if (cpu_has_dyn(0) != 0) return 1;\n")
+-        c_src.push("  if (cpu_has_dyn(0x0010) != 0) return 2;\n")
++        c_src.push("  if (cpu_has_dyn(0x0040) != 0) return 2;\n")
+         c_src.push("  int v4 = __builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"avx512bw\") && __builtin_cpu_supports(\"avx512dq\") && __builtin_cpu_supports(\"avx512cd\") && __builtin_cpu_supports(\"avx512vl\");\n")
+         c_src.push("  int vnni = v4 && __builtin_cpu_supports(\"avx512vnni\");\n")
+         c_src.push("  int vbmi2 = v4 && __builtin_cpu_supports(\"avx512vbmi2\");\n")
+@@ -430,9 +432,9 @@ test "clang compiles CpuHas x86-64-v3 probe IR and host execution matches cpu_su
+         c_src.push("  if ((cpu_has_dyn(3) != 0) != (v4 && vnni)) return 7;\n")
+         c_src.push("  if ((cpu_has_dyn(15) != 0) != (v4 && vnni && vbmi2 && bitalg)) return 8;\n")
+         c_src.push("  if (cpu_has_dyn(0x8000) != 0) return 30;\n")
+-        c_src.push("  if (cpu_has_dyn(0x0011) != 0) return 31;\n")
++        c_src.push("  if (cpu_has_dyn(0x0041) != 0) return 31;\n")
+         c_src.push("  if (cpu_has_dyn(0xFFFF) != 0) return 32;\n")
+-        c_src.push("  uint16_t all[] = { 0, 1, 2, 3, 4, 8, 15, 16, 0x8000, 0x0011, 0xFFFF };\n")
++        c_src.push("  uint16_t all[] = { 0, 1, 2, 3, 4, 8, 15, 16, 0x8000, 0x0041, 0xFFFF };\n")
+         c_src.push("  for (int i = 0; i < 11; i++) if (cpu_has_seeded(all[i]) != 0) return 10 + i;\n")
+         c_src.push("#endif\n")
+         c_src.push("  return 0;\n")
+diff --git a/compiler/llvm/crypto/probes.blood b/compiler/llvm/crypto/probes.blood
+index 7f2cbd1..2d96602 100644
+--- a/compiler/llvm/crypto/probes.blood
++++ b/compiler/llvm/crypto/probes.blood
+@@ -170,7 +170,7 @@ priv fn x86_cpu_features_probe_ir() -> str {
+     let c0 = x86_cpuid_asm("%c0", 0u64)
+     let c1 = x86_cpuid_asm("%c1", 1u64)
+     let c7 = x86_cpuid_asm("%c7", 7u64)
+-    "define internal fastcc i32 @__blood_cpu_features() #0 {\nentry:\n  %flag = load atomic i32, ptr @__blood_cpuid_features monotonic, align 4\n  %init = icmp slt i32 %flag, 0\n  br i1 %init, label %done, label %probe\nprobe:\n${c0}  %maxl = extractvalue { i32, i32, i32, i32 } %c0, 0\n  %has7 = icmp uge i32 %maxl, 7\n  br i1 %has7, label %probe1, label %store_none\nprobe1:\n${c1}  %ecx1 = extractvalue { i32, i32, i32, i32 } %c1, 2\n  %p1 = and i32 %ecx1, 1008210433\n  %ok1 = icmp eq i32 %p1, 1008210433\n  br i1 %ok1, label %xgetbv, label %store_none\nxgetbv:\n  %xcr = call { i32, i32 } asm sideeffect \"xgetbv\", \"={ax},={dx},{cx}\"(i32 0)\n  %xcr0 = extractvalue { i32, i32 } %xcr, 0\n  %xok_b = and i32 %xcr0, 230\n  %xok = icmp eq i32 %xok_b, 230\n  br i1 %xok, label %probe7, label %store_none\nprobe7:\n${c7}  %ebx7 = extractvalue { i32, i32, i32, i32 } %c7, 1\n  %v4_b = and i32 %ebx7, -805109728\n  %v4 = icmp eq i32 %v4_b, -805109728\n  br i1 %v4, label %probe7_v4, label %store_none\nprobe7_v4:\n  %ecx7 = extractvalue { i32, i32, i32, i32 } %c7, 2\n  %vnni_b = and i32 %ecx7, 2048\n  %has_vnni = icmp ne i32 %vnni_b, 0\n  %vnni = select i1 %has_vnni, i32 ${TARGET_FEATURE_AVX512_VNNI.to_u64()}, i32 0\n  %vbmi2_b = and i32 %ecx7, 64\n  %has_vbmi2 = icmp ne i32 %vbmi2_b, 0\n  %vbmi2 = select i1 %has_vbmi2, i32 ${TARGET_FEATURE_AVX512_VBMI2.to_u64()}, i32 0\n  %bitalg_b = and i32 %ecx7, 4096\n  %has_bitalg = icmp ne i32 %bitalg_b, 0\n  %bitalg = select i1 %has_bitalg, i32 ${TARGET_FEATURE_AVX512_BITALG.to_u64()}, i32 0\n  %v1 = or i32 ${TARGET_FEATURE_AVX512_V4.to_u64()}, %vnni\n  %v2 = or i32 %v1, %vbmi2\n  %v3 = or i32 %v2, %bitalg\n  %val = or i32 %v3, -2147483648\n  store atomic i32 %val, ptr @__blood_cpuid_features monotonic, align 4\n  br label %done\nstore_none:\n  store atomic i32 -2147483648, ptr @__blood_cpuid_features monotonic, align 4\n  br label %done\ndone:\n  %cur = phi i32 [ %flag, %entry ], [ %val, %probe7_v4 ], [ -2147483648, %store_none ]\n  ret i32 %cur\n}\n"
++    "define internal fastcc i32 @__blood_cpu_features() #0 {\nentry:\n  %flag = load atomic i32, ptr @__blood_cpuid_features monotonic, align 4\n  %init = icmp slt i32 %flag, 0\n  br i1 %init, label %done, label %probe\nprobe:\n${c0}  %maxl = extractvalue { i32, i32, i32, i32 } %c0, 0\n  %has7 = icmp uge i32 %maxl, 7\n  br i1 %has7, label %probe1, label %store_none\nprobe1:\n${c1}  %ecx1 = extractvalue { i32, i32, i32, i32 } %c1, 2\n  %p1 = and i32 %ecx1, 1008210433\n  %ok1 = icmp eq i32 %p1, 1008210433\n  br i1 %ok1, label %xgetbv, label %store_none\nxgetbv:\n  %xcr = call { i32, i32 } asm sideeffect \"xgetbv\", \"={ax},={dx},{cx}\"(i32 0)\n  %xcr0 = extractvalue { i32, i32 } %xcr, 0\n  %xok_b = and i32 %xcr0, 230\n  %xok = icmp eq i32 %xok_b, 230\n  br i1 %xok, label %probe7, label %store_none\nprobe7:\n${c7}  %ebx7 = extractvalue { i32, i32, i32, i32 } %c7, 1\n  %v4_b = and i32 %ebx7, -805109728\n  %v4 = icmp eq i32 %v4_b, -805109728\n  br i1 %v4, label %probe7_v4, label %store_none\nprobe7_v4:\n  %ecx7 = extractvalue { i32, i32, i32, i32 } %c7, 2\n  %vnni_b = and i32 %ecx7, 2048\n  %has_vnni = icmp ne i32 %vnni_b, 0\n  %vnni = select i1 %has_vnni, i32 ${TARGET_FEATURE_AVX512_VNNI.to_u64()}, i32 0\n  %vbmi2_b = and i32 %ecx7, 64\n  %has_vbmi2 = icmp ne i32 %vbmi2_b, 0\n  %vbmi2 = select i1 %has_vbmi2, i32 ${TARGET_FEATURE_AVX512_VBMI2.to_u64()}, i32 0\n  %bitalg_b = and i32 %ecx7, 4096\n  %has_bitalg = icmp ne i32 %bitalg_b, 0\n  %bitalg = select i1 %has_bitalg, i32 ${TARGET_FEATURE_AVX512_BITALG.to_u64()}, i32 0\n  %v1 = or i32 ${TARGET_FEATURE_AVX512_V4.to_u64()}, %vnni\n  %v2 = or i32 %v1, %vbmi2\n  %v3 = or i32 %v2, %bitalg\n  %vb = and i32 %ecx7, 2\n  %vbmi = shl i32 %vb, 3\n  %maxsub = extractvalue { i32, i32, i32, i32 } %c7, 0\n  %subok = icmp uge i32 %maxsub, 1\n  %c71 = call { i32, i32, i32, i32 } asm sideeffect \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"(i32 7, i32 1)\n  %eax71 = extractvalue { i32, i32, i32, i32 } %c71, 0\n  %bf = and i32 %eax71, 32\n  %bf16 = select i1 %subok, i32 %bf, i32 0\n  %v4bits = or i32 %v3, %vbmi\n  %v5bits = or i32 %v4bits, %bf16\n  %val = or i32 %v5bits, -2147483648\n  store atomic i32 %val, ptr @__blood_cpuid_features monotonic, align 4\n  br label %done\nstore_none:\n  store atomic i32 -2147483648, ptr @__blood_cpuid_features monotonic, align 4\n  br label %done\ndone:\n  %cur = phi i32 [ %flag, %entry ], [ %val, %probe7_v4 ], [ -2147483648, %store_none ]\n  ret i32 %cur\n}\n"
+ }
+ 
+ /// Registers the cached `@__blood_cpuid_features` word and `@__blood_cpu_features` probe in
+diff --git a/compiler/llvm/llvm_unit_tests.blood b/compiler/llvm/llvm_unit_tests.blood
+index 4fbd4ab..436078a 100644
+--- a/compiler/llvm/llvm_unit_tests.blood
++++ b/compiler/llvm/llvm_unit_tests.blood
+@@ -1348,7 +1348,7 @@ test "verify_unit_input enforces @inline(never) and @target_feature contracts on
+     assert unit_input_refused(nv_hint)
+     let nv_cold = base.clone(); nv_cold.function.inline_never = true; nv_cold.function.cold = true
+     assert unit_input_refused(nv_cold)
+-    let tf_unknown = base.clone(); tf_unknown.function.target_features = 0x0010u16
++    let tf_unknown = base.clone(); tf_unknown.function.target_features = 0x0040u16
+     assert unit_input_refused(tf_unknown)
+     let tf_always = base.clone(); tf_always.function.target_features = 1u16; tf_always.function.always_inline = true
+     assert unit_input_refused(tf_always)
+diff --git a/compiler/llvm/simd/lane_arith.blood b/compiler/llvm/simd/lane_arith.blood
+index 039492d..6a0de8a 100644
+--- a/compiler/llvm/simd/lane_arith.blood
++++ b/compiler/llvm/simd/lane_arith.blood
+@@ -21,7 +21,7 @@ priv fn lane_vec_kind(kind: LaneOpKind) -> bool {
+     match kind {
+         LaneOpKind.Load | LaneOpKind.LoadSlice | LaneOpKind.Select | LaneOpKind.Swizzle
+         | LaneOpKind.Alignr | LaneOpKind.Fma | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.PopCount
+-        | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8 | LaneOpKind.WidenI8 | LaneOpKind.UsDot | LaneOpKind.Compress => true
++        | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8 | LaneOpKind.WidenI8 | .Perm2 | .BfDot | LaneOpKind.UsDot | LaneOpKind.Compress => true
+         _ => false
+     }
+ }
+diff --git a/compiler/llvm/simd/lane_ops.blood b/compiler/llvm/simd/lane_ops.blood
+index 914ffc2..6f42c4c 100644
+--- a/compiler/llvm/simd/lane_ops.blood
++++ b/compiler/llvm/simd/lane_ops.blood
+@@ -762,6 +762,7 @@ pub fn emit_lane_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
+         LaneOpKind.UDot | LaneOpKind.SDot => emit_lane_dot(mut out, mut fe, ctx, kind, dst, args)?
+         LaneOpKind.Madd => emit_lane_madd(mut out, mut fe, ctx, dst, args)?
+         LaneOpKind.WidenU8 | LaneOpKind.WidenI8 => emit_lane_widen(mut out, mut fe, ctx, kind, dst, args)?
++        .Perm2 | .BfDot => emit_wide(mut out, mut fe, ctx, kind, dst, args)?
+         LaneOpKind.UsDot => emit_lane_usdot(mut out, mut fe, ctx, dst, args)?
+         LaneOpKind.Compress => emit_lane_compress(mut out, mut fe, ctx, dst, args)?
+     }
+@@ -851,3 +852,26 @@ priv fn push_lane_op_decls(m: BirModule, target: LlvmTarget, isa: SimdIsa, dotpr
+         _ => ()
+     }
+ }
++
++priv fn emit_wide(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, kind: LaneOpKind, dst: Option<u32>, args: Vec<u32>) fails { BodyGap } {
++    let .Some(d) = dst else { fail BodyGap { reason: "wide SIMD missing result" } }
++    let dot = kind is .BfDot
++    if dot && (ctx.c.simd_features & TARGET_FEATURE_AVX512_BF16) == 0 { fail BodyGap { reason: "bfdot requires @target_feature avx512_bf16" } }
++    if !dot && (ctx.c.simd_features & TARGET_FEATURE_AVX512_VBMI) == 0 { fail BodyGap { reason: "perm2 requires @target_feature avx512_vbmi" } }
++    let bytes = "<64 x i8>"
++    let a = load_lane_value(mut out, mut fe, ctx.c.f, args[0], ctx.vt, ctx.al)
++    let b = load_lane_value(mut out, mut fe, ctx.c.f, args[1], bytes, 1)
++    let c = load_lane_value(mut out, mut fe, ctx.c.f, args[2], bytes, 1)
++    let n = fresh_tmp(mut fe)
++    if dot {
++        let name = "llvm.x86.avx512bf16.dpbf16ps.512"
++        fe.traps.sites.push(c_decl(name, "declare <16 x float> @$name(<16 x float>, <32 x bfloat>, <32 x bfloat>) nounwind readnone"))
++        emit_ir2(mut out, fe, "  %bf_l_~n = bitcast <64 x i8> ~0 to <32 x bfloat>\n  %bf_r_~n = bitcast <64 x i8> ~1 to <32 x bfloat>\n", n, b, c)
++        emit_ir2(mut out, fe, "  %wide_~n = call <16 x float> @~0(<16 x float> ~1, <32 x bfloat> %bf_l_~n, <32 x bfloat> %bf_r_~n)\n", n, name, a)
++    } else {
++        let name = "llvm.x86.avx512.vpermi2var.qi.512"
++        fe.traps.sites.push(c_decl(name, "declare $bytes @$name($bytes, $bytes, $bytes) nounwind readnone"))
++        emit_ir4(mut out, fe, "  %wide_~n = call <64 x i8> @~0(<64 x i8> ~1, <64 x i8> ~2, <64 x i8> ~3)\n", n, name, a, b, c)
++    }
++    bind_lane_vec(mut out, fe, d, ctx.vt, "%wide_$n", ctx.al)
++}
+diff --git a/compiler/llvm/target_feature_tests.blood b/compiler/llvm/target_feature_tests.blood
+index bf5d578..39b2452 100644
+--- a/compiler/llvm/target_feature_tests.blood
++++ b/compiler/llvm/target_feature_tests.blood
+@@ -235,7 +235,8 @@ test "x86_target_feature_effective, x86_target_feature_llvm_str, and fn_simd_isa
+     assert x86_target_feature_effective(lx, v3, avx2, 2u16) == 3u16
+     assert x86_target_feature_effective(lx, v3, avx2, 15u16) == 15u16
+     assert x86_target_feature_effective(lx, v3, avx2, 0u16) == 0u16
+-    assert x86_target_feature_effective(lx, v3, avx2, 0x10u16) == 0u16
++    assert x86_target_feature_effective(lx, v3, avx2, 0x40u16) == 0u16
++    assert x86_target_feature_effective(lx, v3, avx2, 0x30u16) == 0x31u16
+ 
+     let no_vnni = TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx512vnni" }
+     assert x86_target_feature_effective(lx, no_vnni, avx2, 2u16) == 0u16
+diff --git a/compiler/llvm/unit/export.blood b/compiler/llvm/unit/export.blood
+index 29410bb..f6fdb06 100644
+--- a/compiler/llvm/unit/export.blood
++++ b/compiler/llvm/unit/export.blood
+@@ -351,7 +351,7 @@ priv fn export_op_is_trap_free(op: BirOp) -> bool {
+                 LaneOpKind.Movemask | LaneOpKind.Select | LaneOpKind.Swizzle | LaneOpKind.Fma
+                 | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.ReduceAdd | LaneOpKind.PopCount
+                 | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8
+-                | LaneOpKind.WidenI8 | LaneOpKind.UsDot | LaneOpKind.Compress => true
++                | LaneOpKind.WidenI8 | .Perm2 | .BfDot | LaneOpKind.UsDot | LaneOpKind.Compress => true
+             }
+         }
+         BirOp.AtomicLoad { target, .. } | BirOp.AtomicStore { target, .. }
+diff --git a/compiler/own/plan/s2_prune/xfer.blood b/compiler/own/plan/s2_prune/xfer.blood
+index 8c98cb7..e12636f 100644
+--- a/compiler/own/plan/s2_prune/xfer.blood
++++ b/compiler/own/plan/s2_prune/xfer.blood
+@@ -435,7 +435,7 @@ priv fn intrinsic_xfer(id: blood.intrinsics.IntrinsicId) -> IntrinsicXfer {
+         // SIMD lane, memory, and arithmetic ops produce raw vectors or scalars (unlike SimdFromArray/SimdToArray copies).
+         .SimdLane | .SimdSplat | .SimdLoad | .SimdLoadSlice | .SimdStore | .SimdStoreSlice | .SimdMovemask | .SimdSelect | .SimdSwizzle | .SimdAlignr
+         | .SimdFma | .SimdSatAdd | .SimdSatSub | .SimdReduceAdd | .SimdPopcount | .SimdUdot | .SimdSdot | .SimdMadd | .SimdWidenU8 | .SimdWidenI8
+-        | .SimdUsdot | .SimdCompress => IntrinsicXfer.Clear
++        | .SimdPerm2 | .SimdBfDot | .SimdUsdot | .SimdCompress => IntrinsicXfer.Clear
+         // Atomics and park/wake return raw addresses, scalars, or unit; none propagate tracked loans.
+         .AtomicAddr | .AtomicFence | .AtomicCompareExchange | .AtomicCompareExchangeAt | .AtomicFetchAdd | .AtomicFetchAddAt | .AtomicFetchAnd
+         | .AtomicFetchAndAt | .AtomicFetchOr | .AtomicFetchOrAt | .AtomicFetchSub | .AtomicFetchSubAt | .AtomicLoad | .AtomicLoadAt | .AtomicStore
+diff --git a/compiler/print/items_tests.blood b/compiler/print/items_tests.blood
+index aa76fff..dece1be 100644
+--- a/compiler/print/items_tests.blood
++++ b/compiler/print/items_tests.blood
+@@ -168,7 +168,7 @@ test "item fn prints @inline(never) and @target_feature and they parse back" {
+     assert p_tf.text.contains("@target_feature(x86: \"avx512_v4\", x86: \"avx512_vnni\")\n")
+     let b_tf = blood.parse(p_tf.text)?
+     assert b_tf.items[0].attrs.len() == 1 && b_tf.items[0].attrs[0].path == "target_feature" && b_tf.items[0].attrs[0].args.len() == 2
+-    d.kind = blood.DefKind.Fn { func: blood.DefFn { target_features: 0x0010u16, ..base } }
++    d.kind = blood.DefKind.Fn { func: blood.DefFn { target_features: 0x0040u16, ..base } }
+     assert try { let _ = print(d, blood.Presentation { name: "t.bad", docs: "", locals: [], slots: [] })?; false } catch { blood.Unsupported { feature, .. } => feature is blood.Feature.Construct { what: blood.Construct.Malformed } }
+ }
+ 
+diff --git a/compiler/prove/bir/op_types.blood b/compiler/prove/bir/op_types.blood
+index 87bb0f1..015d157 100644
+--- a/compiler/prove/bir/op_types.blood
++++ b/compiler/prove/bir/op_types.blood
+@@ -414,6 +414,19 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
+                     let lane_ok = if kind is compiler.LaneOpKind.WidenU8 { st is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U8, width: sw } && sw == w } else { st is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I8, width: sw } && sw == w }
+                     req_rule(lane_ok, compiler.VerifyRule.UnarySource)?
+                 }
++                .Perm2 | .BfDot => {
++                    let ok = if kind is .Perm2 {
++                        tn is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U8, width: w } && w == 64
++                    } else {
++                        tn is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.F32, width: w } && w == 16
++                    }
++                    req_rule(ok && dst is Option.Some { value: d } && regs[d.to_u64()] == ty && args.len() == 3 && place is Option.None, compiler.VerifyRule.BinaryResult)?
++                    req_rule(regs[args[0].to_u64()] == ty, compiler.VerifyRule.BinaryLeft)?
++                    for i in 1..3 {
++                        let t = m.types[type_idx_rule(m, regs[args[i].to_u64()], compiler.VerifyRule.BinaryRight)?]
++                        req_rule(t is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U8, width: w } && w == 64, compiler.VerifyRule.BinaryRight)?
++                    }
++                }
+                 compiler.LaneOpKind.UsDot => {
+                     let ok = tn is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I32, width: w } && (w == 4u32 || w == 8u32 || w == 16u32)
+                     req_rule(ok && dst is Option.Some { value: d } && regs[d.to_u64()] == ty && args.len() == 3 && place is Option.None, compiler.VerifyRule.BinaryResult)?
+diff --git a/compiler/prove/domain/check.blood b/compiler/prove/domain/check.blood
+index d972f00..6b5a5ec 100644
+--- a/compiler/prove/domain/check.blood
++++ b/compiler/prove/domain/check.blood
+@@ -95,7 +95,7 @@ priv fn vb_check_op(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, m
+                 | compiler.LaneOpKind.Fma | compiler.LaneOpKind.SatAdd | compiler.LaneOpKind.SatSub
+                 | compiler.LaneOpKind.ReduceAdd | compiler.LaneOpKind.PopCount | compiler.LaneOpKind.UDot
+                 | compiler.LaneOpKind.SDot | compiler.LaneOpKind.Madd | compiler.LaneOpKind.WidenU8
+-                | compiler.LaneOpKind.WidenI8 | compiler.LaneOpKind.UsDot
++                | compiler.LaneOpKind.WidenI8 | .Perm2 | .BfDot | compiler.LaneOpKind.UsDot
+                 | compiler.LaneOpKind.Compress => match bounds {
+                     compiler.Bounds.Checked | compiler.Bounds.Proved => bounds
+                     compiler.Bounds.IndexMax { .. } => fail ProofInvalid { block: bi, inst: ii, kind: ProofSite.LaneBounds }
+diff --git a/compiler/resolve/items_more.blood b/compiler/resolve/items_more.blood
+index c447cc3..37e8e25 100644
+--- a/compiler/resolve/items_more.blood
++++ b/compiler/resolve/items_more.blood
+@@ -243,9 +243,6 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
+             target_span = Option.Some(a.span)
+         }
+         "target_feature" => {
+-            if !in_std_realm_trusted(c.ns, c.self_key.bind_ns, c.path, c.trust) {
+-                fail word_reject(blood.Code.UnsupportedType, a.span, "@target_feature is written only in the std or compiler realm, not in an application file")
+-            }
+             if target_features_span is Option.Some(prev) {
+                 fail dup_reject_at(a.span, prev, "duplicate @target_feature attribute; list every feature in one @target_feature")
+             }
+@@ -266,6 +263,10 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
+                 }
+                 target_features = target_features | bit
+             }
++            if !in_std_realm_trusted(c.ns, c.self_key.bind_ns, c.path, c.trust)
++                && (target_features & (compiler.TARGET_FEATURE_AVX512_VBMI | compiler.TARGET_FEATURE_AVX512_BF16)) != target_features {
++                fail word_reject(blood.Code.UnsupportedType, a.span, "application kernels may specialize only for avx512_vbmi and avx512_bf16")
++            }
+             target_features_span = Option.Some(a.span)
+         }
+         "interpolator" => {

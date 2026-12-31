@@ -1,0 +1,110 @@
+namespace ds.grams;
+
+// Engram projections of n-grams seen before, in memory. The value of a 2-, 3- or 4-gram depends on
+// its compressed tokens only, so an entry stays true through rollbacks, other chats and new runs.
+//
+// Lane 0 alone looks up and hands out entries, before a meeting (layer.engram_plan). Then every lane
+// writes its own rows of the missing ones, and the next meeting ends that: no entry is looked up
+// again before it. An n-gram that comes twice in a batch is a hit the second time, as a lane fills all
+// missing entries before it reads any. Entries used by a batch are not evicted in it; if a set
+// has no other, the value goes to a place of the batch's own that no key leads to.
+
+pub const WAYS: u64 = 8
+priv const KEY: u64 = 4         // words of an entry in keys: tokens, tokens, Engram layer + 1 (0: empty), pass of its last use
+priv const BLOCK: u64 = 256     // entries allocated together
+
+pub struct Cache {
+    values: u64                     // per entry: the outputs of one order of one layer
+    orders: u64
+    batch: u64
+    sets: u64
+    keys: Vec<std.sync.Atomic<u64>>
+    blocks: Vec<Vec<std.sync.Atomic<u16>>>  // the values in BF16; behind the sets those of the batch
+    plan: Vec<std.sync.Atomic<u64>>         // [local Engram slot][batch token][order] 2*entry, + 1 if it is to be filled
+    tally: Vec<std.sync.Atomic<u64>>
+}
+
+pub const LOOKUPS: u64 = 0
+pub const HITS: u64 = 1
+pub const PASS: u64 = 2
+pub const FILLED: u64 = 3       // entries that were empty before
+pub const READ: u64 = 4         // bytes of weights read to fill entries
+
+pub fn Cache.none() -> Cache { Cache { values: 0, orders: 0, batch: 0, sets: 0, keys: [], blocks: [], plan: [], tally: [] } }
+
+/// At most room bytes for the given number of Engram layers in the range.
+pub fn Cache.open(room: u64, slots: u64, batch: u64, orders: u64, values: u64) -> Cache needs { std.tasks.Tasks } {
+    if room == 0 || slots == 0 { return Cache.none() }
+    let own = slots*batch*orders
+    let some = room/(2*values + 8*KEY + 8)
+    let sets = if some > own { (some - own)/WAYS } else { 0 }
+    let entries = sets*WAYS + own
+    let ids = [i for i in 0..((entries + BLOCK - 1)/BLOCK)]
+    // The lanes touch the pages first, side by side.
+    let blocks = std.tasks.par_map(ids.view_of(), |i: u64| -> Vec<std.sync.Atomic<u16>> {
+        [std.sync.Atomic.new<u16>(0) for j in 0..(values*std.num.min(BLOCK, entries - i*BLOCK))]
+    })
+    Cache {
+        values, orders, batch, sets, blocks: move blocks,
+        keys: [std.sync.Atomic.new<u64>(0) for i in 0..(sets*WAYS*KEY)],
+        plan: [std.sync.Atomic.new<u64>(0) for i in 0..own],
+        tally: [std.sync.Atomic.new<u64>(0) for i in 0..8],
+    }
+}
+
+pub fn Cache.on(c: Cache) -> bool { c.orders != 0 }
+pub fn Cache.entries(c: Cache) -> u64 { c.sets*WAYS }
+pub fn Cache.count(c: Cache, what: u64) -> u64 { c.tally[what].load(.Relaxed) }
+pub fn Cache.add(c: Cache, what: u64, n: u64) { let _ = c.tally[what].fetch_add(n, .Relaxed) }
+
+pub fn Cache.size(c: Cache) -> u64 { (c.entries() + c.plan.len())*2*c.values + 8*(c.keys.len() + c.plan.len()) }
+
+/// The outputs of an entry.
+pub fn Cache.at(c: Cache, entry: u64) -> [std.sync.Atomic<u16>] {
+    let from = entry%BLOCK*c.values
+    c.blocks[entry/BLOCK][from..(from + c.values)]
+}
+
+/// Where the plan is of an order of a token.
+pub fn Cache.place(c: Cache, slot: u64, token: u64, order: u64) -> u64 { (slot*c.batch + token)*c.orders + order }
+
+@overflow(wrap)
+priv fn spread(a: u64, b: u64, layer: u64) -> u64 {
+    let h = (a ^ (a >> 29))*0xbf58476d1ce4e5b9
+    h = (h ^ b ^ (h >> 32))*0x94d049bb133111eb
+    h = (h ^ layer ^ (h >> 29))*0xbf58476d1ce4e5b9
+    h ^ (h >> 32)
+}
+
+/// Plans one n-gram, two tokens in each of a and b. True if its value is there or will be when it is read.
+pub fn Cache.find(c: Cache, place: u64, layer: u64, a: u64, b: u64) -> bool {
+    let pass = c.count(PASS)
+    c.add(LOOKUPS, 1)
+    let own = c.entries() + place
+    let best = own
+    if c.sets > 0 {
+        let first = spread(a, b, layer)%c.sets*WAYS
+        let oldest = pass
+        for e in first..(first + WAYS) {
+            let k = c.keys[(e*KEY)..(e*KEY + KEY)]
+            let used = k[3].load(.Relaxed)
+            if k[2].load(.Relaxed) == layer + 1 && k[0].load(.Relaxed) == a && k[1].load(.Relaxed) == b {
+                k[3].store(pass, .Relaxed)
+                c.plan[place].store(2*e, .Relaxed)
+                c.add(HITS, 1)
+                return true
+            }
+            if used < oldest { oldest = used; best = e }
+        }
+    }
+    if best != own {
+        let k = c.keys[(best*KEY)..(best*KEY + KEY)]
+        if k[2].load(.Relaxed) == 0 { c.add(FILLED, 1) }
+        k[0].store(a, .Relaxed)
+        k[1].store(b, .Relaxed)
+        k[2].store(layer + 1, .Relaxed)
+        k[3].store(pass, .Relaxed)
+    }
+    c.plan[place].store(2*best + 1, .Relaxed)
+    false
+}

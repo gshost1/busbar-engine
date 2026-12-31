@@ -1,0 +1,457 @@
+namespace ds.load;
+
+// Expert matrices from the file into the layout of experts.forward, several experts at a time.
+// Each worker holds the file bytes of one matrix of one expert, so loading a layer needs the
+// packed layer and a few megabytes.
+//
+// Projections the converter widened from 8 bits are packed again while they are read, 32 rows
+// at a time, so the BF16 and the packed form of a tensor are never in memory together.
+
+/// The routed experts and the shared one. x: spans in the file of gate, down, up (MXFP4, all
+/// experts of a matrix in a row), then shared gate, down, up (BF16).
+///
+/// BLOOD_EXPERTS in the environment picks the kernels: exact (or nothing) or fast, experts_fast.blood,
+/// with the shared expert in 4 bits. Options behind fast, as in fast,routed3,skip=0.1,most=4: shared8, the
+/// shared expert in 8 bits; routed3, the routed ones in 3; skip=SHARE and most=COUNT leave out routed
+/// experts below SHARE of a token's best weight and all but its COUNT heaviest. What the last three
+/// do to answers is untested.
+pub fn experts(files: [i32], hp: ds.Hp, x: [ds.Tensor; 6], mode: [u64; 4]) -> ds.moe.Packed
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel } {
+    experts_fq(files, hp, x, mode, ds.fq.FqPlan.off(), [])?
+}
+
+pub fn experts_fq(files: [i32], hp: ds.Hp, x: [ds.Tensor; 6], mode: [u64; 4], fq: ds.fq.FqPlan, book: [u8]) -> ds.moe.Packed
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel } {
+    let kind = routed_kind(hp,mode)
+    if kind==experts.FILE4_1B {
+        let compact = pack_layer(files,hp,x,[kind,mode[1],mode[2],mode[3]],fq,book)?
+        if compact.base.len()!=0 { return move compact }
+        // All workers have joined and the compact allocation has been released.
+        let err = std.os.from_raw(2)
+        let notice: [u8] = "experts at ${x[0].at}: over 4096 scale exceptions, using plain FILE4 for this layer\n"
+        std.sys.Fs.write_all(err,notice) ?? ()
+        let _ = std.os.into_raw(move err)
+    }
+    pack_layer(files,hp,x,mode,fq,book)?
+}
+
+pub fn routed_kind(hp: ds.Hp, mode: [u64;4]) -> u64 {
+    // The kernel expands one strip on the stack. Keep plain FILE4 for
+    // wider matrices and for shapes where the tail costs more than it saves.
+    if mode[1]!=0 && mode[0]==experts.FILE4 && std.num.max(hp.n,hp.ff)<=experts.COMPACT_COLS &&
+       experts.fast_size(experts.FILE4_1B,std.num.max(hp.n,hp.ff),std.num.min(hp.n,hp.ff)) < hp.n*hp.ff/32*17 {
+        return experts.FILE4_1B
+    }
+    mode[0]
+}
+
+priv fn pack_layer(files: [i32], hp: ds.Hp, x: [ds.Tensor; 6], mode: [u64; 4], fq: ds.fq.FqPlan, book: [u8]) -> ds.moe.Packed
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel } {
+    let h = hp.n
+    let ff = hp.ff
+    let count = ds.moe.EXPERTS
+    let one = h*ff/32*17
+    if hp.experts != count || h % 32 != 0 || ff % 32 != 0 { fail ds.BadModel { what: "expert shape" } }
+    for s in 0..6 {
+        let routed = s < 3
+        let ok = if routed { x[s].kind == ds.MXFP4 && x[s].len == count*one } else { x[s].kind == ds.BF16 && x[s].len == 2*h*ff }
+        let cols = if s % 3 == 1 { ff } else { h }
+        if !ok || x[s].cols != cols { fail ds.BadModel { what: "expert matrix type or shape" } }
+    }
+    let sz8 = h*ff + h*ff/1024
+    let fast = mode[1] != 0
+    let three = fast && mode[0] == experts.BITS3
+    let gate = if fast { experts.fast_size(mode[1], ff, h) } else { sz8 }       // also up
+    let down = if fast { experts.fast_size(mode[1], h, ff) } else { sz8 }
+    let to4 = experts.fast_size(mode[0], ff, h)       // a matrix of a routed expert
+    let back = experts.fast_size(mode[0], h, ff)
+    let step = 2*to4 + back        // one routed expert: gate, down, up. The shared expert follows.
+    let data = Vec.filled<u8>(ds.moe.PAD + count*step + 2*gate + down, 0)
+    let base = [ds.moe.PAD + e*step for e in 0..(count + 1)]
+    let bad = std.sync.Atomic.new<u32>(0)
+    let overflow = std.sync.Atomic.new<u32>(0)
+    let lead = std.tasks.Tasks.width()
+    std.tasks.par_for_chunks_mut(mut data[ds.moe.PAD..(ds.moe.PAD+count*step)], step, |e: u64, mut out: [u8]| -> () {
+        // Queue the following expert while packing this one. Different tasks
+        // normally visit consecutive experts, so keep the lead one pool wide.
+        if one >= 1048576 && e + lead < count {
+            ds.parts.expect_reads(files,[x[s].at + (e+lead)*one for s in 0..3],one)
+        }
+        if overflow.load(.Relaxed)!=0 { return }
+        let fq_routed = fq.active && fq.routed.scheme != ds.fq.FQ_NONE
+        let buf = std.bytes.Bytes.with_capacity(one)
+        for s in 0..3 {
+            buf.truncate(0)
+            if !ds.parts.pread(files, x[s].at + e*one, one, mut buf) { bad.store(1, .Relaxed); return }
+            let rows = if s == 1 { h } else { ff }
+            let cols = h*ff/rows
+            let src = buf.view_of()
+            if fq_routed {
+                let at = [0u64,to4,to4+back][s]
+                let size = if s==1 { back } else { to4 }
+                if !ds.fq.pack_routed(fq.routed, book, src, rows, cols, mut out[at..at+size]) {
+                    bad.store(1,.Relaxed)
+                    return
+                }
+                continue
+            }
+            if mode[0]==experts.FILE4_1B {
+                let at = [0u64,to4,to4+back][s]
+                let size = if s==1 { back } else { to4 }
+                if !experts.pack_compact(src,rows,cols,mut out[at..at+size]) {
+                    overflow.store(1,.Relaxed)
+                    return
+                }
+            } else if three {
+                let full = Vec.filled<u8>(one, 0)
+                ds.moe.pack4(src, 0, rows, cols, mut full, 0)
+                experts.fast_pack3(full, rows, cols, mut out[(s*to4)..((s + 1)*to4)])
+            } else { ds.moe.pack4(src, 0, rows, cols, mut out, s*one) }
+        }
+    })
+    if bad.load(.Relaxed) != 0 { fail ds.BadModel { what: "short read of an expert" } }
+    if overflow.load(.Relaxed)!=0 { return ds.moe.Packed { data: [], base: [] } }
+    let sh_rule = if fq.active { fq.shared } else { ds.fq.FqRule.none() }
+    for s in 0..3 {
+        let cols = if s == 1 { ff } else { h }
+        let at = ds.moe.PAD + count*step + [0u64, gate, gate + down][s]
+        let size = if s == 1 { down } else { gate }
+        if fast { fast_matrix(files,x[3+s].at,mode[1],h*ff/cols,cols,sh_rule,mut data[at..(at+size)])? }
+        else { shared_matrix_fq(files,x[3+s].at,h*ff,cols,true,sh_rule,mut data[at..(at+size)])? }
+    }
+    if fast { for v in mode { base.push(v) } } else { experts.index_shared(data, mut base, h, ff) }
+    ds.moe.Packed { data, base }
+}
+
+/// The last four words of a fast layer's base, from BLOOD_EXPERTS. The second is 0 for the exact kernels.
+pub fn choice() -> [u64; 4] needs { std.sys.Fs } fails { ds.BadModel } {
+    // Through the file, as the callers of this package have no std.sys.Env to give.
+    let all = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/environ") ?? [])
+    for entry in all.split("\0") {
+        if std.text.starts_with(entry, "BLOOD_EXPERTS=") { return pick(entry[14..])? }
+    }
+    [0, 0, 0, 6]
+}
+
+pub fn pick(text: str) -> [u64; 4] fails { ds.BadModel } {
+    if text == "" || text == "exact" { return [0, 0, 0, 6] }
+    let out = [experts.FILE4, experts.BITS4, 0, 6]
+    let words = text.split(",")
+    let bad = words[0] != "fast"
+    for word in words[1..] {
+        if word == "shared8" { out[1] = experts.BITS8 }
+        else if word == "routed3" { out[0] = experts.BITS3 }
+        else if std.text.starts_with(word, "skip=") {
+            let v = std.num.parse_f64(word[5..]) ?? -1.0
+            if !(v >= 0.0 && v <= 1.0) { bad = true } else { out[2] = v.to_f32().to_bits().to_u64() }
+        } else if std.text.starts_with(word, "most=") {
+            let v = std.num.parse_u64(word[5..]) ?? 0
+            if v < 1 || v > 6 { bad = true } else { out[3] = v }
+        } else { bad = true }
+    }
+    if bad { fail ds.BadModel { what: "BLOOD_EXPERTS=$text" } }
+    if !experts.fast_available() { fail ds.BadModel { what: "BLOOD_EXPERTS=$text on a host without AVX-512 VBMI" } }
+    out
+}
+
+/// One matrix of the shared expert from BF16 into the strips of experts.fast_pack.
+priv fn fast_matrix(files: [i32], offset: u64, kind: u64, rows: u64, cols: u64, rule: ds.fq.FqRule, mut data: [u8])
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel } {
+    let size = experts.fast_size(kind, 16, cols)
+    let bad = std.sync.Atomic.new<u32>(0)
+    let do_fq = rule.scheme != ds.fq.FQ_NONE
+    ds.parts.expect_reads(files, [offset], 2*rows*cols)
+    std.tasks.par_for_chunks_mut(mut data[0..(rows/16*size)], size, |s: u64, mut out: [u8]| -> () {
+        let buf = std.bytes.Bytes.with_capacity(32*cols)
+        if !ds.parts.pread(files, offset + 32*s*cols, 32*cols, mut buf) {
+            bad.store(1, .Relaxed)
+            return
+        }
+        if do_fq {
+            let raw = buf.into_vec()
+            ds.fq.apply_bf16_rows(rule, mut raw, 16, cols, 16*s, 0, 0)
+            if !experts.fast_pack(raw, kind, cols, mut out) { bad.store(1, .Relaxed) }
+        } else {
+            if !experts.fast_pack(buf.view_of(), kind, cols, mut out) { bad.store(1, .Relaxed) }
+        }
+    })
+    if bad.load(.Relaxed) != 0 { fail ds.BadModel { what: "short or invalid shared expert" } }
+}
+
+/// Codes in the strips of moe.weave8, or row by row as in a PACKED8 tensor, then the scales.
+/// Each lane owns complete 32-row bands. Only the small scale suffix needs a join.
+pub fn shared_matrix(files: [i32], offset: u64, count: u64, cols: u64, strips: bool, mut data: [u8])
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel } {
+    shared_matrix_fq(files, offset, count, cols, strips, ds.fq.FqRule.none(), mut data)?
+}
+
+priv fn shared_matrix_fq(files: [i32], offset: u64, count: u64, cols: u64, strips: bool, rule: ds.fq.FqRule, mut data: [u8])
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel } {
+    let band = 32*cols
+    let scales = [std.sync.Atomic.new<u32>(0) for i in 0..(count/1024)]
+    let bad = std.sync.Atomic.new<u32>(0)
+    let do_fq = rule.scheme != ds.fq.FQ_NONE
+    ds.parts.expect_reads(files,[offset],2*count)
+    std.tasks.par_for_chunks_mut(mut data[0..count],band,|r: u64, mut out: [u8]| -> () {
+        let buf = std.bytes.Bytes.with_capacity(2*band)
+        if !ds.parts.pread(files,offset+2*r*band,2*band,mut buf) { bad.store(1,.Relaxed); return }
+        let part = Vec.filled<u8>(cols/32,0)
+        let codes = Vec.filled<u8>(band,0)
+        if do_fq {
+            let raw = buf.into_vec()
+            ds.fq.apply_bf16_rows(rule, mut raw, 32, cols, 32*r, 0, 0)
+            ds.fq.encode_fp8_band_lossy(raw, cols, mut codes, mut part)
+        } else {
+            if !ds.moe.encode_band(buf.view_of(),0,cols,mut codes,mut part,60) { bad.store(1,.Relaxed); return }
+        }
+        if strips { ds.moe.weave8(codes,cols,mut out) } else { for i in 0..band { out[i] = codes[i] } }
+        for k in 0..part.len() { scales[r*part.len()+k].store(part[k].to_u32(),.Relaxed) }
+    })
+    if bad.load(.Relaxed) != 0 { fail ds.BadModel { what: "short or invalid shared expert" } }
+    for k in 0..scales.len() { data[count+k] = scales[k].load(.Relaxed).to_u8() }
+}
+
+/// Bytes experts takes for one layer.
+pub fn experts_size(hp: ds.Hp) -> u64 { experts_size_for(hp,[0,0,0,6]) }
+
+/// Pre-load estimate. After packing, Model.held uses the actual allocation including fallback.
+pub fn experts_size_for(hp: ds.Hp, mode: [u64;4]) -> u64 {
+    let kind = routed_kind(hp,mode)
+    let shared = if mode[1]==0 { 3*(hp.n*hp.ff + hp.n*hp.ff/1024) }
+                 else { 2*experts.fast_size(mode[1],hp.ff,hp.n)+experts.fast_size(mode[1],hp.n,hp.ff) }
+    ds.moe.PAD + hp.experts*(2*experts.fast_size(kind,hp.ff,hp.n)+experts.fast_size(kind,hp.n,hp.ff)) + shared
+}
+
+/// Bytes it needs besides while it reads.
+pub fn experts_extra(hp: ds.Hp, lanes: u64) -> u64 { std.num.max(lanes*(hp.n*hp.ff/32*17), 2*hp.n*hp.ff) }
+
+/// Appends the tensor at span t of the file to data, packed to 8 bits when moe.recoverable
+/// allows it and every value survives. Otherwise the bytes of the file.
+pub fn projection(files: [i32], name: str, t: ds.Tensor, mut data: std.bytes.Bytes) -> ds.Tensor
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel } {
+    projection_as(files,name,t,0,mut data)?
+}
+
+pub fn projection_as(files: [i32], name: str, t: ds.Tensor, kind: u32, mut data: std.bytes.Bytes) -> ds.Tensor
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel } {
+    columns_fq(files,name,t,0,t.cols,kind,ds.fq.FqRule.none(),0,0,ds.fq.pair_books(0),mut data)?
+}
+
+pub fn projection_fq(files: [i32], name: str, t: ds.Tensor, kind: u32, rule: ds.fq.FqRule, head_dim: u64, rot_dim: u64, books: ds.fq.PairBooks, mut data: std.bytes.Bytes) -> ds.Tensor
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel } {
+    columns_fq(files,name,t,0,t.cols,kind,rule,head_dim,rot_dim,books,mut data)?
+}
+
+/// count rows of the file from row on, only columns [first, first+t.cols) of the full ones it has.
+priv fn read_rows(files: [i32], t: ds.Tensor, first: u64, full: u64, row: u64, count: u64, mut buf: std.bytes.Bytes) -> bool
+        needs { std.sys.Fs } {
+    if t.cols == full { return ds.parts.pread(files,t.at+2*row*full,2*count*full,mut buf) }
+    for r in row..row+count {
+        if !ds.parts.pread(files,t.at+2*(r*full+first),2*t.cols,mut buf) { return false }
+    }
+    true
+}
+
+priv fn fetch_columns(files: [i32], t: ds.Tensor, first: u64, full: u64, mut data: std.bytes.Bytes) -> ds.Tensor
+        needs { std.sys.Fs } fails { ds.BadModel } {
+    if t.cols == full { return ds.fetch(files,t,mut data)? }
+    let at = data.len()
+    if !read_rows(files,t,first,full,0,t.rows,mut data) { fail ds.BadModel { what: "short read" } }
+    ds.Tensor { at, len: t.len, kind: t.kind, cols: t.cols, rows: t.rows }
+}
+
+priv fn fetch_columns_fq(files: [i32], t: ds.Tensor, first: u64, full: u64, rule: ds.fq.FqRule, head_dim: u64, rot_dim: u64, mut data: std.bytes.Bytes) -> ds.Tensor
+        needs { std.sys.Fs } fails { ds.BadModel } {
+    if rule.scheme == ds.fq.FQ_NONE || t.kind != ds.BF16 {
+        return fetch_columns(files, t, first, full, mut data)?
+    }
+    let tmp = std.bytes.Bytes.with_capacity(t.len)
+    if !read_rows(files, t, first, full, 0, t.rows, mut tmp) { fail ds.BadModel { what: "short read" } }
+    let raw = tmp.into_vec()
+    ds.fq.apply_bf16_rows(rule, mut raw, t.rows, t.cols, 0, head_dim, rot_dim)
+    let at = data.len()
+    data.push_bytes(raw)
+    ds.Tensor { at, len: t.len, kind: t.kind, cols: t.cols, rows: t.rows }
+}
+
+/// projection_as for cols columns of a tensor from first on, as a matrix of their own.
+pub fn columns_as(files: [i32], name: str, whole: ds.Tensor, first: u64, cols: u64, kind: u32, mut data: std.bytes.Bytes) -> ds.Tensor
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel } {
+    columns_fq(files, name, whole, first, cols, kind, ds.fq.FqRule.none(), 0, 0, ds.fq.pair_books(0), mut data)?
+}
+
+pub fn columns_fq(files: [i32], name: str, whole: ds.Tensor, first: u64, cols: u64, kind: u32, rule: ds.fq.FqRule, head_dim: u64, rot_dim: u64, books: ds.fq.PairBooks, mut data: std.bytes.Bytes) -> ds.Tensor
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel } {
+    let full = whole.cols
+    let t = if cols == full { whole } else { ds.Tensor { at: whole.at, len: whole.len/full*cols, kind: whole.kind, cols, rows: whole.rows } }
+    // The portable model can exercise the same integer products via SIMD lowering.
+    let pair = ds.num.pair_kind(kind)
+    if kind == ds.num.MIX344 && (head_dim == 0 || head_dim%16 != 0 || rot_dim%16 != 0 || rot_dim > head_dim || head_dim/16 > 255) {
+        fail ds.BadModel { what: "mix344 needs whole strips in each rotary and non-rotary region" }
+    }
+    let supported = t.kind == ds.BF16 && t.cols > 0 && t.cols <= 8192 && t.cols%(if pair { 32u64 } else { 64u64 }) == 0 &&
+                    t.len > 0 && t.len%(64*t.cols) == 0
+    if !supported || (kind == 0 && !ds.moe.recoverable(name, t)) { return fetch_columns_fq(files, t, first, full, rule, head_dim, rot_dim, mut data)? }
+    let at = data.len()
+    let band = 32*t.cols
+    let count = t.len/2
+    let four = kind == ds.num.D4
+    let size = if kind == 0 { band } else if kind == ds.num.F4 { experts.fast_size(experts.BITS4,32,t.cols) }
+               else { band/64*(if four { 34u64 } else { 66u64 }) }
+    let scales = std.bytes.Bytes.with_capacity(count/1024)
+    let batch = 2*std.num.min(std.tasks.Tasks.width(),if pair { 36u64 } else { 8u64 })
+    let bad = std.sync.Atomic.new<u32>(0)
+    let do_fq = rule.scheme != ds.fq.FQ_NONE
+    let pitch = 64*full        // bytes of a band in the file
+    let next: u64 = 0
+    while next < count/band {
+        let end = std.num.min(next+batch,count/band)
+        if end < count/band {
+            ds.parts.expect_reads(files,[t.at+end*pitch],pitch*std.num.min(batch,count/band-end))
+        }
+        let ids = [r for r in next..end]
+        let parts = std.tasks.par_map(ids.view_of(), |r: u64| -> Vec<u8> {
+            let buf = std.bytes.Bytes.with_capacity(2*band)
+            let codes = Vec.filled<u8>(if pair { 0u64 } else { size },0)
+            let part = Vec.filled<u8>(t.cols/32,0)
+            if !read_rows(files,t,first,full,32*r,32,mut buf) { bad.store(1,.Relaxed); return [] }
+            let raw_vec: Vec<u8> = []
+            if do_fq {
+                raw_vec = [buf.view_of()[i] for i in 0..buf.len()]
+                ds.fq.apply_bf16_rows(rule, mut raw_vec, 32, t.cols, 32*r, head_dim, rot_dim)
+            }
+            let src: [u8] = if do_fq { raw_vec } else { buf.view_of() }
+            if pair { return ds.fq.pair_band(src,t.cols,32*r,kind,head_dim,rot_dim,books) }
+            if kind == ds.num.F4 {
+                for s in 0..2 {
+                    if !experts.fast_pack(src[s*band..(s+1)*band],experts.BITS4,t.cols,mut codes[s*size/2..(s+1)*size/2]) { return [] }
+                }
+                return codes
+            }
+            if kind != 0 { dense_band(src,t.cols,four,mut codes); return codes }
+            if !ds.moe.pack_band(src,0,t.cols,mut codes,mut part) { return [] }
+            for v in part { codes.push(v) }
+            codes
+        })
+        if bad.load(.Relaxed) != 0 { fail ds.BadModel { what: "short read of $name" } }
+        for i in 0..parts.len() {
+            if parts[i].len() == 0 { data.truncate(at); return fetch_columns_fq(files,t,first,full,rule,head_dim,rot_dim,mut data)? }
+            if pair { data.push_bytes(parts[i]); continue }
+            data.push_bytes(parts[i][0..size])
+            scales.push_bytes(parts[i][size..])
+        }
+        next = end
+    }
+    if kind == ds.num.MIX344 {
+        let tag = kind | ((head_dim/16).to_u32()<<8) | (rot_dim/16).to_u32()
+        return ds.Tensor { at, len: data.len()-at, kind: tag, cols: t.cols, rows: t.rows }
+    }
+    if kind != 0 { return ds.Tensor { at, len: data.len()-at, kind, cols: t.cols, rows: t.rows } }
+    data.push_bytes(scales)
+    ds.Tensor { at, len: count + count/1024, kind: ds.moe.PACKED8, cols: t.cols, rows: t.rows }
+}
+
+@overflow(wrap)
+pub fn dense_band(raw: [u8], cols: u64, four: bool, mut out: [u8]) {
+    let step = if four { ds.num.D4_BLOCK } else { ds.num.D8_BLOCK }
+    let limit = if four { 7i32 } else { 127i32 }
+    for r in 0..32 {
+        for k in 0..(cols/64) {
+            let at = (r/16*(cols/64)+k)*step
+            let i = 2*(r*cols+k*64)
+            let row = raw[i..i+128]
+            let peak: u16 = 0
+            for j in 0..64 { peak = std.num.max(peak,std.bytes.load_u16_le(row,2*j)&32767) }
+            let scale = ds.num.unbf(peak)/limit.to_f32()
+            let inv = if peak == 0 { 0.0f32 } else { 1.0f32/scale }
+            std.bytes.store_u16_le_slice(mut out,at+2*(r%16),peak)
+            for j in 0..64 {
+                let x = ds.num.unbf(std.bytes.load_u16_le(row,2*j))
+                let code = (ds.num.nearest(x*inv)+limit+1).to_u8()
+                let p = at+32+4*(r%16)+j%4
+                if !four { out[p+64*(j/4)] = code }
+                else if j%8 < 4 { out[p+64*(j/8)] = code }
+                else { out[p+64*(j/8)] = out[p+64*(j/8)] | (code << 4) }
+            }
+        }
+    }
+}
+
+/// Maps one 8-bit FP8 E4M3FN code (0..255) to its exact 16-bit BF16 pattern.
+pub fn e4m3fn_to_bf16(code: u8) -> u16 {
+    let c = code.to_u64()
+    let sign = (c & 0x80) << 8
+    let exp = (c >> 3) & 0x0f
+    let mant = c & 0x07
+    if exp == 0 {
+        if mant == 0 { return sign.to_u16() }
+        let m = mant
+        let sh: u64 = 0
+        while (m & 0x08) == 0 {
+            m = m << 1
+            sh += 1
+        }
+        let bf_exp = 121 - sh
+        let bf_mant = (m & 0x07) << 4
+        return (sign | (bf_exp << 7) | bf_mant).to_u16()
+    }
+    if exp == 15 && mant == 7 {
+        return (sign | 0x7fc0).to_u16()
+    }
+    let bf_exp = exp + 120
+    let bf_mant = mant << 4
+    (sign | (bf_exp << 7) | bf_mant).to_u16()
+}
+
+/// Decodes one MXFP8-32 packed Engram row into row_width BF16 u16 values at out[out_at..].
+/// Returns false on invalid scale byte (0xFF) or out-of-range shifted exponent.
+pub fn decode_engram8_row(raw: [u8], at: u64, row_width: u64, mut out: [u16], out_at: u64) -> bool {
+    if row_width % ds.ENGRAM8_BLOCK_ELEMS != 0 { return false }
+    let blocks = row_width / ds.ENGRAM8_BLOCK_ELEMS
+    for b in 0..blocks {
+        let base_in = at + b * ds.ENGRAM8_BLOCK_BYTES
+        let scale_u8 = raw[base_in].to_u64()
+        if scale_u8 == 255 { return false }
+        let shift = scale_u8.to_i64() - 127
+        let base_out = out_at + b * ds.ENGRAM8_BLOCK_ELEMS
+        for k in 0..ds.ENGRAM8_BLOCK_ELEMS {
+            let code = raw[base_in + 1 + k]
+            let base_bf = e4m3fn_to_bf16(code)
+            let low7 = code & 0x7f
+            if low7 == 0 || low7 == 0x7f {
+                out[base_out + k] = base_bf
+            } else {
+                let exp = ((base_bf.to_u64() >> 7) & 0xff).to_i64() + shift
+                if exp <= 0 || exp >= 255 { return false }
+                out[base_out + k] = ((base_bf.to_u64() & 0x807f) | (exp.to_u64() << 7)).to_u16()
+            }
+        }
+    }
+    true
+}
+
+/// Decodes one MXFP8-32 packed Engram row and appends 2*row_width little-endian BF16 bytes to out.
+pub fn decode_engram8_row_bytes(raw: [u8], at: u64, row_width: u64, mut out: std.bytes.Bytes) -> bool {
+    if row_width % ds.ENGRAM8_BLOCK_ELEMS != 0 { return false }
+    let blocks = row_width / ds.ENGRAM8_BLOCK_ELEMS
+    for b in 0..blocks {
+        let base_in = at + b * ds.ENGRAM8_BLOCK_BYTES
+        let scale_u8 = raw[base_in].to_u64()
+        if scale_u8 == 255 { return false }
+        let shift = scale_u8.to_i64() - 127
+        for k in 0..ds.ENGRAM8_BLOCK_ELEMS {
+            let code = raw[base_in + 1 + k]
+            let base_bf = e4m3fn_to_bf16(code)
+            let low7 = code & 0x7f
+            if low7 == 0 || low7 == 0x7f {
+                out.push_u16_le(base_bf)
+            } else {
+                let exp = ((base_bf.to_u64() >> 7) & 0xff).to_i64() + shift
+                if exp <= 0 || exp >= 255 { return false }
+                let val = ((base_bf.to_u64() & 0x807f) | (exp.to_u64() << 7)).to_u16()
+                out.push_u16_le(val)
+            }
+        }
+    }
+    true
+}

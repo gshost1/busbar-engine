@@ -1,0 +1,85 @@
+namespace ds.spark_fake;
+
+// Stands in for the drafter (spark.blood) in tests of the relay, with the same functions. Its guesses
+// come from a file, one line of numbers between commas for every run that asks for a draft, in
+// their order: the tokens it will claim from position 0 on, right or wrong. A number with a ? behind it is
+// a guess of low confidence (0.25, others 0.75). Behind the end of the line it claims token 0.
+//
+// It also checks what a real drafter relies on: that states come in order without gaps, each once,
+// and before the draft that needs them. For every position it prints a hash of the states so far, so
+// two runs of the same tokens can be compared however differently they went round the ring.
+
+pub struct Draft {
+    lines: Vec<Vec<u64>>
+    sure: Vec<Vec<bool>>
+    begun: u64          // runs so far
+    chat: u64           // the one everything is about now
+    number: u64         // of its run, from 1, if the caller knows; else 0, and runs count in the order they begin
+    run: Vec<u64>       // [chat] lines[run - 1] is in use
+    pos: Vec<u64>       // [chat] states of positions before this one are here
+    hash: Vec<u64>
+    width: u64
+    delay: u64          // ns a draft takes
+}
+
+/// path: FILE or MS:FILE.
+pub fn Draft.open(path: str, width: u64, chats: u64) -> Draft needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = path.clone()
+    let delay: u64 = 0
+    let cut = path.split(":")
+    if cut.len() == 2 {
+        delay = 1000000*(std.num.parse_u64(cut[0]) ?? 0)
+        file = cut[1].clone()
+    }
+    let raw = std.sys.Fs.read(file)?
+    let d = Draft { lines: [], sure: [], begun: 0, chat: 0, number: 0, run: Vec.filled<u64>(chats, 0), pos: Vec.filled<u64>(chats, 0), hash: Vec.filled<u64>(chats, 0), width, delay }
+    for line in std.text.from_utf8_lossy(raw).split("\n") {
+        if line == "" { continue }
+        let toks: Vec<u64> = []
+        let sure: Vec<bool> = []
+        for word in line.split(",") {
+            sure.push(!word.ends_with("?"))
+            toks.push(std.num.parse_u64(word.split("?")[0]) ?? 0)
+        }
+        d.lines.push(toks)
+        d.sure.push(sure)
+    }
+    d
+}
+
+pub fn Draft.width(d: Draft) -> u64 { d.width }
+
+/// What follows is about this chat and run.
+pub fn Draft.turn_to(mut d: Draft, chat: u64, number: u64) { d.chat = chat; d.number = number }
+
+pub fn Draft.observe(mut d: Draft, pos: u64, nt: u64, state: [u8]) needs { std.sys.Stdio } {
+    let c = d.chat
+    assert pos == d.pos[c] && state.len() == nt*d.width
+    // By token, as the same tokens come in batches of another size after another option.
+    for t in 0..nt {
+        d.hash[c] = std.hash.xxh64(state[(t*d.width)..((t + 1)*d.width)], d.hash[c])
+        std.sys.Stdio.eprintln("states: run ${d.run[c]} position ${pos + t} hash ${d.hash[c]}")
+    }
+    d.pos[c] += nt
+}
+
+/// The next state is that of position pos. 0 begins a run.
+pub fn Draft.rewind(mut d: Draft, pos: u64) {
+    assert pos == 0
+    d.begun += 1
+    d.run[d.chat] = if d.number > 0 { d.number } else { d.begun }
+    d.pos[d.chat] = 0
+    d.hash[d.chat] = 0
+}
+
+pub fn Draft.propose(mut d: Draft, token: u64, pos: u64, n: u64, mut out: Vec<u64>, mut conf: Vec<f32>) {
+    let run = d.run[d.chat]
+    assert pos == d.pos[d.chat] && run > 0 && run <= d.lines.len()
+    let until = std.perf.now_ns() + d.delay
+    while std.perf.now_ns() < until {}
+    for i in (pos + 1)..(pos + 1 + n) {
+        let here = i < d.lines[run - 1].len()
+        out.push(if here { d.lines[run - 1][i] } else { 0u64 })
+        conf.push(if here && !d.sure[run - 1][i] { 0.25 } else { 0.75 })
+    }
+}

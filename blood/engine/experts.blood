@@ -1,0 +1,516 @@
+namespace experts;
+
+pub fn wide_available() -> bool {
+    std.cpu.has_avx512_vnni() && std.cpu.has_avx512_vbmi()
+}
+
+/// Whether this build and host can run the fast experts.
+pub fn fast_available() -> bool {
+    let wide = wide_available()
+    wide
+}
+
+@inline(always)
+priv fn widen(x: u16) -> f32 { std.f32.from_bits(x.to_u32() << 16) }
+
+@inline(always)
+priv fn bf(x: f32) -> u16 {
+    if x != x { return 0x7fc0 }
+    let b = x.to_bits()
+    ((b + 32767 + ((b >> 16) & 1)) >> 16).to_u16()
+}
+
+@overflow(wrap)
+priv fn silu(g: f32) -> f32 {
+    let d = if g < -200.0 { 200.0f64 } else { -g.to_f64() }
+    let t = d * 1.4426950408889634 + 6755399441055744.0
+    let r = d - (t - 6755399441055744.0) * 0.6931471805599453
+    let p = 1.0f64/6227020800.0
+    for v in [479001600.0f64,39916800.0,3628800.0,362880.0,40320.0,5040.0,
+              720.0,120.0,24.0,6.0,2.0,1.0,1.0] { p = p*r + 1.0/v }
+    let e = p * std.f64.from_bits((t.to_bits()+1023) << 52)
+    let z = if e >= 3.4028235677973366e38 { std.f32.from_bits(0x7f800000) } else { e.to_f32() }
+    g / (1.0f32 + z)
+}
+
+@inline(always)
+priv fn scale(b: u8) -> f32 {
+    std.f32.from_bits(if b == 0 { 0x400000 } else if b == 255 { 0x7fc00000 } else { b.to_u32() << 23 })
+}
+
+@inline(always)
+priv fn units(c: u32) -> i32 {
+    let e = (c >> 3) & 15
+    let m = (c & 7).to_i32()
+    let v = if e == 0 { m } else { (8+m) << (e-1).to_i32() }
+    if c >= 128 { -v } else { v }
+}
+
+@inline(always)
+priv fn rounded(v: u32, n: u32) -> u32 {
+    (v + ((1u32 << (n-1))-1) + ((v >> n)&1)) >> n
+}
+
+priv fn quant(x: [u16], mut q: [i32], mut sc: [f32]) {
+    for k in 0..(x.len()/32) {
+        let peak: u16 = 0
+        for j in 0..32 { peak = std.num.max(peak,x[k*32+j]&32767) }
+        assert peak < 0x7f80
+        let a = widen(peak)
+        let m = if a < 0.0001 { 0.0001f32 } else { a }
+        let s = ((m * (1.0f32/448.0)).to_bits()+0x7fffff) >> 23
+        let f = std.f32.from_bits(s << 23)
+        sc[k] = f
+        for j in 0..32 {
+            let b = (widen(x[k*32+j])/f).to_bits()
+            let mag = b & 0x7fffffff
+            let e = mag >> 23
+            let c = if mag >= 0x43e00000 { 126u32 }
+                    else if e >= 121 { rounded(mag,20)-960 }
+                    else if e < 117 { 0u32 }
+                    else { rounded((mag&0x7fffff)|0x800000,141-e) }
+            q[k*32+j] = units(c | ((b >> 24)&128))
+        }
+    }
+}
+
+// Row r of a strip, one block at a time, for hosts without the wide path.
+priv fn scalar(w: [u8], scales: [u8], n: u64, shared: bool, q: [i32], sc: [f32], r: u64) -> f32 {
+    let table = [0i32,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12]
+    let acc = 0.0f32
+    for k in 0..(n/32) {
+        let x = q[k*32..k*32+32]
+        if shared {
+            let c = w[k*512..k*512+512]
+            let sum = 0i64
+            for v in 0..8 {
+                for j in 0..4 {
+                    let b = c[64*v+4*r+j]
+                    if (b&127)==127 { return std.f32.from_bits(0x7fc00000) }
+                    sum += units(b.to_u32()).to_i64()*x[4*v+j].to_i64()
+                }
+            }
+            acc = std.f32.fma(sum.to_f32()*(sc[k]/262144.0),scale(scales[k]),acc)
+        } else {
+            let c = w[k*256..k*256+256]
+            let sum = 0i32
+            for v in 0..4 {
+                for j in 0..4 {
+                    let b = c[64*v+4*r+j].to_u64()
+                    sum += table[b&15]*x[4*v+j]+table[b>>4]*x[16+4*v+j]
+                }
+            }
+            acc = std.f32.fma(sum.to_f32()*(sc[k]/1024.0),scale(w[n*8+k*16+r]),acc)
+        }
+    }
+    acc
+}
+
+// ---- the weights ----
+//
+// base[0..384] are the byte offsets of the routed experts by ID, base[384] of the shared one.
+// Each expert is gate, down, up. A routed matrix is a run of strips of 16 rows: for every 32
+// columns 4 vectors of 16 dwords, where row r owns dword r and byte j of vector v has column
+// 4*v+j in its low half and 16+4*v+j in its high half, then for every 32 columns 16 scales.
+// A shared matrix has strips of 8 vectors every 32 columns, byte j of vector v is column 4*v+j,
+// and after all strips a scale per 32 by 32 values.
+// base[385..388] point into base itself, at the index note_rare made of each shared matrix.
+
+/// Lists the weights of a shared matrix that two signed bytes cannot express, per strip:
+/// column, then block*16 + row in the next 16 bits, then what is left of the weight.
+priv fn note_rare(w: [u8], cols: u64, rows: u64, mut base: Vec<u64>) {
+    let starts = base.len()
+    for s in 0..(rows/16+1) { base.push(0) }
+    for s in 0..(rows/16) {
+        base[starts+s] = base.len()
+        let strip = w[s*16*cols..(s+1)*16*cols]
+        for v in 0..(cols/4) {
+            let mag = std.simd.u8x64.load(strip,64*v) & std.simd.u8x64.splat(127)
+            if !((mag < std.simd.u8x64.splat(32)) | (mag == std.simd.u8x64.splat(127))).any() { continue }
+            for b in 0..64 {
+                let c = strip[64*v+b]
+                let u = units((c&127).to_u32())
+                let low = ((u+4)&7)-4
+                let left = if (c&127)==127 { RARE_NAN } else if c>=128 { -low } else { low }
+                if left==0 { continue }
+                base.push((4*v+b%4) | ((v/8*16+b/4)<<16) | (left.to_u32().to_u64()<<32))
+            }
+        }
+    }
+    base[starts+rows/16] = base.len()
+}
+priv const RARE_NAN: i32 = 1000
+
+/// Completes base, which holds the 385 offsets, once data is in place.
+pub fn index_shared(data: [u8], mut base: Vec<u64>, h: u64, m: u64) {
+    assert base.len()==385
+    for s in 0..3 { base.push(0) }
+    for s in 0..3 {
+        base[385+s] = base.len()
+        let p = base[384]+s*(h*m+h*m/1024)
+        let cols = if s==1 { m } else { h }
+        note_rare(data[p..p+h*m],cols,h*m/cols,mut base)
+    }
+}
+
+// Rows first..first+count of matrix s of an expert at data[at..], times the prepared vectors of
+// slots. One strip meets every vector before the next strip is read, so several tokens cost one
+// pass over memory. Vector i goes to dst[i*room..].
+@overflow(wrap)
+priv fn multiply(data: [u8], base: [u64], at: u64, s: u64, h: u64, m: u64, shared: bool,
+                 first: u64, count: u64, slots: [u64], d: [i32], sc: [f32], tokens: [u64], q: [i32],
+                 mut extra: [f64], mut row: [i32], mut dst: [f32], room: u64, wide: bool) {
+    let n = if s==1 { m } else { h }
+    let nb = n/32
+    let p = at + s*(if shared { h*m+h*m/1024 } else { h*m/2+h*m/32 })
+    let size = if shared { 16*n } else { n/2*17 }
+    for j in 0..(count/16) {
+        let strip = first/16+j
+        let w = data[p+strip*size..p+(strip+1)*size]
+        let t = p+h*m+strip/2*nb
+        let scales = if shared { data[t..t+nb] } else { w[0..0] }
+        for i in 0..slots.len() {
+            let to = i*room+16*j
+            let v = d[slots[i]*nb*PANEL..(slots[i]+1)*nb*PANEL]
+            let f = sc[slots[i]*nb..(slots[i]+1)*nb]
+            if !wide {
+                whole(v,n,mut row)
+                for r in 0..16 { dst[to+r] = scalar(w,scales,n,shared,row,f,r) }
+            } else if shared {
+                let x = q[tokens[i]*n..(tokens[i]+1)*n]
+                let start = base[385+s]+strip
+                let rare = base[base[start]..base[start+1]]
+                for e in rare {
+                    let left = (e>>32).to_i32()
+                    let add = if left==RARE_NAN { std.f64.from_bits(0x7ff8000000000000) }
+                              else { (left*x[e&0xffff]).to_f64() }
+                    extra[(e>>16)&0xffff] += add
+                }
+                shared_rows(w,scales,n,v,extra[0..16*nb],f,mut dst[to..to+16])
+                for e in rare { extra[(e>>16)&0xffff] = 0.0 }
+            } else {
+                routed(w,n,v,f,mut dst[to..to+16])
+            }
+        }
+    }
+}
+
+
+// Each block has exactly one producer. Relaxed atomics permit shared access
+// in Blood, the pool barriers publish whole blocks. Matrix loops consume
+// ordinary lane-local arrays, never atomic loads in the inner product.
+@align(64)
+pub struct Block {
+    priv aux: [Atomic<i32>;32],
+}
+
+pub fn scratch(rows: u64, h: u64, m: u64) -> Vec<Block> {
+    // What a lane hands the others in either path.
+    let count = std.num.max(rows*(1+h/32+7*(m/32)),if m==0 { 0u64 } else { 1+(MOST_ROWS*7*(m/32)*REC+31)/32 })
+    [Block {
+        aux: [Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),
+              Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),
+              Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),
+              Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),
+              Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),
+              Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),
+              Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),
+              Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0),Atomic.new<i32>(0)],
+    } for i in 0..count]
+}
+
+priv fn publish(x: [u16], blocks: [Block], mut q: [i32], mut sc: [f32], mut d: [i32]) {
+    quant(x,mut q,mut sc)
+    digits(q,x.len(),mut d)
+    for k in 0..(x.len()/32) {
+        let p = d[k*PANEL..(k+1)*PANEL]
+        for j in 0..PANEL { blocks[k].aux[j].store(p[j],.Relaxed) }
+        blocks[k].aux[PANEL].store(sc[k].to_bits().to_i32(),.Relaxed)
+    }
+}
+
+priv fn read_blocks(blocks: [Block], mut sc: [f32], mut d: [i32]) {
+    for k in 0..blocks.len() {
+        for j in 0..PANEL { d[k*PANEL+j] = blocks[k].aux[j].load(.Relaxed) }
+        sc[k] = std.f32.from_bits(blocks[k].aux[PANEL].load(.Relaxed).to_u32())
+    }
+}
+
+// Call on each persistent PoolTasks lane. Caller joins before consuming out
+// or reusing scratch. No spin. Allocate experts.scratch(rows,h,m) once.
+// x/out BF16 [rows,h], ids and weights [rows,6]. Offsets in bytes.
+// data and base as described above, or of a fast layer (experts_fast.blood), which takes up to
+// MOST_ROWS rows whatever scratch was made for. Only selected offsets are dereferenced.
+// Valid finite activations and hidden states, default IEEE environment.
+pub fn forward(data: [u8], base: [u64], x: [u16], ids: [u16], weights: [f32],
+               h: u64, m: u64, lane: u64, team: std.sync.Barrier,
+               scratch: [Block], out: [Atomic<u16>]) {
+    let timing = Phases.off()
+    run(Tree.none(),mut timing,data,base,x,ids,weights,h,m,lane,team,scratch,out)
+}
+
+pub fn run(tree: Tree, mut timing: Phases, data: [u8], base: [u64], x: [u16], ids: [u16], weights: [f32],
+               h: u64, m: u64, lane: u64, team: std.sync.Barrier,
+               scratch: [Block], out: [Atomic<u16>]) {
+    if base.len()==FAST_LEN { fast(tree,mut timing,data,base,x,ids,weights,h,m,lane,team,scratch,out); return }
+    let threads = team.parties()
+    assert h>0 && h<=5120 && m>0 && m<=2304 && h%32==0 && m%32==0 && lane<threads
+    let rows = x.len()/h
+    assert rows>=1 && rows<=4 && x.len()==rows*h && ids.len()==rows*6 && weights.len()==ids.len()
+    assert base.len()>388
+    let wide = wide_available()
+    let nb = h/32
+    let mb = m/32
+    let stride = 1+nb+7*mb
+    // The distinct experts in ascending order, the shared one last, each with the tokens that
+    // use it. use = 7*token + the place in that token's selection.
+    let chosen = [0u64;25]
+    let from = [0u64;26]
+    let uses = [0u64;28]
+    let who = [0u64;28]
+    let experts: u64 = 0
+    let filled: u64 = 0
+    let next: u64 = 0
+    while next<=384 {
+        let id: u64 = 384
+        for i in ids { if i.to_u64()>=next && i.to_u64()<id { id=i.to_u64() } }
+        chosen[experts] = id
+        for t in 0..rows {
+            for j in 0..7 {
+                if (if j==6 { 384u64 } else { ids[t*6+j].to_u64() })!=id { continue }
+                uses[filled] = 7*t+j
+                who[filled] = t
+                filled += 1
+            }
+        }
+        experts += 1
+        from[experts] = filled
+        next = id+1
+    }
+    assert filled==7*rows
+    for w in weights { assert w.to_bits()<0x7f800000 }
+
+    let d = [0i32;17280]
+    let q = [0i32;20480]
+    let sc = [0.0f32;640]
+    let extra = [0.0f64;2560]
+    let row = [0i32;5120]
+    let y = [0.0f32;384]
+    let up = [0.0f32;384]
+    let hid = [0u16;96]
+    let mq = [0i32;96]
+    let ms = [0.0f32;3]
+    let md = [0i32;81]
+    let lo = nb*lane/threads*32
+    let hi = nb*(lane+1)/threads*32
+    if lane==0 && !tree.fixed {
+        scratch[0].aux[0].store(0,.Relaxed)
+        scratch[0].aux[16].store(0,.Relaxed)
+    }
+    for t in 0..rows {
+        let start = t*stride+1
+        publish(x[t*h+lo..t*h+hi],scratch[start+lo/32..start+hi/32],mut q,mut sc,mut d)
+    }
+    join_all(tree,team,lane,mut timing)
+    for t in 0..rows {
+        let start = t*stride+1
+        read_blocks(scratch[start..start+nb],mut sc[t*nb..(t+1)*nb],mut d[t*nb*PANEL..(t+1)*nb*PANEL])
+        if wide { whole(d[t*nb*PANEL..(t+1)*nb*PANEL],h,mut q[t*h..(t+1)*h]) }
+    }
+    // Interleave the experts, the shared one first. A lane delayed in a tile never holds up a
+    // fixed share of the remaining rows.
+    let tile = if tree.fixed { 32u64 } else { 96u64 }
+    let cursor = lane
+    loop {
+        let job = if tree.fixed { cursor } else { scratch[0].aux[0].fetch_add(1,.Relaxed).to_u64() }
+        cursor += threads
+        let a = job/experts*tile
+        if a>=m { break }
+        let e = experts-1-job%experts
+        let count = std.num.min(m-a,tile)
+        let users = who[from[e]..from[e+1]]
+        let shared = chosen[e]==384
+        let p = base[chosen[e]]
+        multiply(data,base,p,0,h,m,shared,a,count,users,d,sc,users,q,mut extra,mut row,mut y,96,wide)
+        multiply(data,base,p,2,h,m,shared,a,count,users,d,sc,users,q,mut extra,mut row,mut up,96,wide)
+        for k in 0..users.len() {
+            let use = uses[from[e]+k]
+            let weight = if shared { 1.0f32 } else { weights[use/7*6+use%7] }
+            for i in 0..count {
+                let g = widen(bf(y[k*96+i]))
+                let u = widen(bf(up[k*96+i]))
+                let v = if u>10.0 { 10.0f32 } else if u< -10.0 { -10.0f32 } else { u }
+                let z = silu(if g>10.0 { 10.0f32 } else { g }) * v
+                hid[i] = bf(z*weight)
+            }
+            // Quantize the local hidden rows before the projection barrier.
+            let start = use/7*stride+1+nb+use%7*mb
+            publish(hid[0..count],scratch[start+a/32..start+(a+count)/32],mut mq,mut ms,mut md)
+        }
+    }
+    join_all(tree,team,lane,mut timing)
+    timing.mark(11)
+    // Cache the prepared hidden states once per lane. The kernels only touch private storage.
+    let panels = [0i32;54432]
+    let scales = [0.0f32;2016]
+    for t in 0..rows {
+        for j in 0..7 {
+            let start = t*stride+1+nb+j*mb
+            let slot = 7*t+j
+            read_blocks(scratch[start..start+mb],mut scales[slot*mb..(slot+1)*mb],
+                        mut panels[slot*mb*PANEL..(slot+1)*mb*PANEL])
+        }
+        if wide { whole(panels[(7*t+6)*mb*PANEL..(7*t+7)*mb*PANEL],m,mut q[t*m..(t+1)*m]) }
+    }
+    // Claim whole output ranges, keeping their seven-term sums local.
+    // At eight lanes the real shape gives 32 jobs of 160 rows each.
+    let chunk = if tree.fixed { 16u64 } else if threads<=2 { 640u64 } else if threads<=4 { 320u64 } else { 160u64 }
+    let sum = [0.0f32;2560]
+    let z = [0.0f32;2560]
+    cursor = lane
+    loop {
+        let first = (if tree.fixed { cursor } else { scratch[0].aux[16].fetch_add(1,.Relaxed).to_u64() })*chunk
+        cursor += threads
+        if first>=h { break }
+        let count = std.num.min(chunk,h-first)
+        for i in 0..(rows*640) { sum[i] = 0.0 }
+        for e in 0..experts {
+            let users = who[from[e]..from[e+1]]
+            multiply(data,base,base[chosen[e]],1,h,m,chosen[e]==384,first,count,uses[from[e]..from[e+1]],
+                     panels,scales,users,q,mut extra,mut row,mut z,640,wide)
+            for k in 0..users.len() {
+                for i in 0..count { sum[users[k]*640+i] += widen(bf(z[k*640+i])) }
+            }
+        }
+        for t in 0..rows {
+            for i in 0..count { out[t*h+first+i].store(bf(sum[t*640+i]),.Relaxed) }
+        }
+    }
+}
+
+// One arrival cache line and one release line per L3. Only the last lane
+// at each L3 participates in the root. No lane can lap another because
+// the next release needs every lane to have observed the previous one.
+pub struct Tree {
+    cpus: Vec<u64>
+    group: Vec<u64>
+    sizes: Vec<u64>
+    flags: Vec<Atomic<u64>>
+    fixed: bool
+    spin: bool
+    num: Vec<u64>       // where a lane's share of fixed work starts, see part; empty: every lane the same
+    den: Vec<u64>
+}
+
+pub fn Tree.none() -> Tree {
+    Tree { cpus: [], group: [], sizes: [], flags: [], fixed: false, spin: false, num: [], den: [] }
+}
+
+/// Where lane's share of count units of fixed work starts, and that of the lane before it ends; count for lane == lanes.
+@inline(always)
+pub fn Tree.part(a: Tree, lane: u64, lanes: u64, count: u64) -> u64 {
+    if a.num.len() == 0 { count*lane/lanes } else { count*a.num[lane]/a.den[lane] }
+}
+
+/// Shares of the work that reads weights. Memory bandwidth belongs to an L3 group, however many lanes it has (39 GB/s
+/// for 4, 7 or 8 cores of a Genoa group), so with the same rows for every lane the group with most lanes sets the pace
+/// and the others wait. "group", the default: every group the same share, split evenly among its lanes. "lane": every
+/// lane the same, as before. "7:6:6": these weights for the groups in their order. Groups of one size: all the same.
+/// False if `how` is none of these.
+priv fn Tree.weigh(mut a: Tree, how: str) -> bool {
+    a.num = []
+    a.den = []
+    if how == "lane" { return true }
+    let w: Vec<u64> = []
+    if how == "group" { for s in a.sizes { w.push(1) } }
+    else {
+        for word in how.split(":") {
+            let v = std.num.parse_u64(word) ?? 0
+            if v == 0 || v > 4096 { return false }
+            w.push(v)
+        }
+    }
+    if w.len() != a.sizes.len() { return false }
+    let total: u64 = 0
+    for v in w { total += v }
+    let before: u64 = 0
+    for g in 0..a.sizes.len() {
+        for j in 0..a.sizes[g] {
+            a.num.push(before*a.sizes[g] + j*w[g])
+            a.den.push(total*a.sizes[g])
+        }
+        before += w[g]
+    }
+    a.num.push(1)
+    a.den.push(1)
+    true
+}
+
+/// weigh by BLOOD_SPLIT of the environment, read through the file, as load.blood reads BLOOD_EXPERTS.
+priv fn Tree.split(mut a: Tree) -> bool needs { std.sys.Fs } {
+    let all = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/environ") ?? [])
+    for entry in all.split("\0") {
+        if std.text.starts_with(entry, "BLOOD_SPLIT=") { return a.weigh(entry[12..]) }
+    }
+    a.weigh("group")
+}
+
+pub fn Tree.parse(text: str, lanes: u64, fixed: bool, spin: bool) -> Tree needs { std.sys.Fs } {
+    let a = Tree.none()
+    if text == "" { return a }
+    for part in text.split("/") {
+        let start = a.cpus.len()
+        for word in part.split(",") {
+            let cpu = std.num.parse_u64(word) ?? 1024
+            if cpu >= 1024 { return Tree.none() }
+            for other in a.cpus { if other == cpu { return Tree.none() } }
+            a.cpus.push(cpu)
+            a.group.push(a.sizes.len())
+        }
+        if start == a.cpus.len() { return Tree.none() }
+        a.sizes.push(a.cpus.len()-start)
+    }
+    if a.cpus.len() != lanes || !a.split() { return Tree.none() }
+    a.flags = [Atomic.new<u64>(0) for i in 0..(32*(a.sizes.len()+1))]
+    a.fixed = fixed
+    a.spin = spin
+    a
+}
+
+priv fn arrive(a: Tree, at: u64, count: u64) -> bool {
+    let epoch = a.flags[at+16].load(.Acquire)
+    if a.flags[at].fetch_add(1,.AcqRel)+1 == count {
+        a.flags[at].store(0,.Relaxed)
+        return true
+    }
+    while a.flags[at+16].load(.Acquire) == epoch {}
+    false
+}
+
+pub fn Tree.join(a: Tree, lane: u64) {
+    let group = a.group[lane]
+    let at = 32*(group+1)
+    if arrive(a,at,a.sizes[group]) {
+        if a.sizes.len()>1 && arrive(a,0,a.sizes.len()) { let _ = a.flags[16].fetch_add(1,.Release) }
+        let _ = a.flags[at+16].fetch_add(1,.Release)
+    }
+}
+
+// Per-lane elapsed time. Only read the clock when profiling is enabled.
+pub struct Phases { active: bool, since: u64, current: u64, sum: [u64;19] }
+pub fn Phases.off() -> Phases { Phases { active: false, since: 0, current: 0, sum: [0u64;19] } }
+pub fn Phases.mark(mut p: Phases, phase: u64) {
+    if !p.active { return }
+    let now = std.perf.now_ns()
+    if p.since != 0 { p.sum[p.current] += now-p.since }
+    p.current = phase
+    p.since = now
+}
+
+priv fn join_all(tree: Tree, team: std.sync.Barrier, lane: u64, mut p: Phases) {
+    let was = p.current
+    p.mark(14)
+    if tree.spin { tree.join(lane) } else { let _ = team.wait() }
+    if p.active { p.sum[17] += 1 }
+    p.mark(was)
+}

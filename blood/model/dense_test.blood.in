@@ -1,0 +1,33 @@
+namespace ds.dense_test;
+
+// Exercise the actual packer, eight-row tiles, uneven lane boundaries,
+// slow path for zero scales and rejection of non-FP8 weights on AVX2.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let n: u64 = 128
+        let rows: u64 = 96
+        let t = ds.Tensor { at: 0, len: rows*n*2, cols: n, rows, kind: ds.BF16 }
+        let x = Vec.filled<u16>(n,0)
+        let y = [std.sync.Atomic.new<u32>(0) for i in 0..rows]
+        let d = std.bytes.Bytes.new()
+        for i in 0..n { x[i] = ds.num.bf(((i*7919%167).to_f32()-83.0)/53.0) }
+        for r in 0..rows {
+            for j in 0..n {
+                let v = ((r*71 + j*43 + j*r)%31).to_f32()-15.0
+                let scale = if r >= 64 && j < 32 { 0.0f32 } else { std.f32.from_bits((115+(r/32)*3+j/32).to_u32()<<23) }
+                d.push_u16_le(ds.num.bf(v*scale))
+            }
+        }
+        let want = [ds.num.dot_bf(d.view_of(),2*r*n,x,n).to_bits() for r in 0..rows]
+        let packed = ds.moe.recover("blk.0.attn_q_a.weight",t,mut d)
+        assert packed.kind == ds.moe.PACKED8
+        for lane in 0..5 { ds.num.rows(d.view_of(),packed,x,rows*lane/5,rows*(lane+1)/5,y,0) }
+        for r in 0..rows { assert y[r].load(.Relaxed) == want[r] }
+        d.resize(t.len,0)
+        d.put_u16_le(0,0x3f81)
+        let plain = ds.moe.recover("blk.0.attn_kv.weight",t,mut d)
+        assert plain.kind == ds.BF16 && d.len() == t.len
+        std.sys.Stdio.write_out("96 packed rows identical to BF16, nonrepresentable tensor retained\n")?
+        0
+    }
+}

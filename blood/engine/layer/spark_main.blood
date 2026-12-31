@@ -1,0 +1,184 @@
+namespace ds.spark_test;
+
+// Test program of the drafter, built by spark_test.sh in place of ds.run.main:
+//   spark cases MAIN.gguf DRAFT.gguf STATES CASES BACK [LIMIT]   drafts against a reference, on BLOOD_THREADS lanes, meeting
+//                                                               at the barrier and then once more at the tree of --wide
+//   spark time DRAFT.gguf [ROUNDS [POSITION [GUESSES]]]                    the real drafter with a made-up token table and output matrix
+// BLOOD_HEAD=short or check: with the 2-bit copy of the output matrix (quick.blood).
+// MAIN.gguf needs token_embd.weight and output.weight only. STATES holds tapped states of width() bytes each. CASES, by line:
+//   observe POS COUNT INDEX_IN_STATES
+//   rewind POS
+//   propose TOKEN POS N TOKEN_1..TOKEN_N [CONF_1..CONF_N]
+
+/// A main model of which only the token table and the output matrix exist.
+priv fn stand_in(n: u64, vocab: u64, move data: std.bytes.Bytes, embd: ds.Tensor, out: ds.Tensor) -> ds.Model needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel } {
+    let head = ds.quick.mode()?
+    let quick: Vec<u8> = []
+    if head != ds.quick.FULL { quick = ds.quick.build(data.view_of(), out) }
+    let none = ds.Tensor { at: 0, len: 0, kind: 0, cols: 0, rows: 0 }
+    let hp = ds.Hp {
+        layers: 0, n, vocab, ff: 0, experts: 0, heads: 0, head: 0, rank: 0, groups: 0, out_rank: 0, window: 0, idx_heads: 0, idx_head: 0,
+        idx_top: 0, cand_src: -1, cand_blocks: 0, cand_block: 0, sinkhorn: 0, hc_eps: 0.0, eps: 0.0, rot: 0, rope_base: 0.0, comp_base: 0.0,
+        yarn_factor: 0.0, ctx_orig: 0, beta_fast: 0.0, beta_slow: 0.0, weights_scale: 0.0, gram: 0, hashes: 0, row_width: 0, pad: 0,
+    }
+    ds.Model {
+        hp, first: 0, last: 0, data, layers: [], wiring: [], packs: [], files: [], print: [0u8; 32], need: "", owned: 0, held: 0,
+        embd, out_norm: none, out, quick, head, engram_table: none, engram_all: [], engram_mult: [], engram_offsets: [], engram_primes: [], engram_map: [],
+    }
+}
+
+priv fn from_file(path: str) -> ds.Model needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel, std.sys.IoError } {
+    let r = ds.parts.Parts.open(path)?
+    let embd = r.span("token_embd.weight")?
+    let out = r.span("output.weight")?
+    let data = std.bytes.Bytes.with_capacity(embd.len + out.len)
+    embd = ds.fetch(r.files, embd, mut data)?
+    out = ds.fetch(r.files, out, mut data)?
+    stand_in(embd.cols, embd.rows, move data, embd, out)?
+}
+
+priv fn number(s: str) -> u64 { std.num.parse_u64(s) ?? std.u64.MAX }
+
+priv fn cases(main_path: str, path: str, states_path: str, cases_path: str, back: u64, limit: f64) -> u8
+        needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ds.BadModel, std.sys.IoError } {
+    let m = from_file(main_path)?
+    let lanes = std.tasks.Tasks.width()
+    let cpus = "0"
+    for i in 1..lanes { cpus = "$cpus${if i == lanes/2 { "/" } else { "," }}$i" }
+    let a = one_way(m, path, states_path, cases_path, back, limit, experts.Tree.none())?
+    let b = one_way(m, path, states_path, cases_path, back, limit, experts.Tree.parse(cpus, lanes, true, true))?
+    a + b
+}
+
+priv fn one_way(m: ds.Model, path: str, states_path: str, cases_path: str, back: u64, limit: f64, move tree: experts.Tree) -> u8
+        needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ds.BadModel, std.sys.IoError } {
+    let lanes = std.tasks.Tasks.width()
+    let d = ds.spark.Draft.open(path, m, lanes, 4096, back)?
+    d.tree = move tree
+    let states = std.sys.Fs.read(states_path)?
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(cases_path)?)
+    let lines: Vec<Vec<str>> = []
+    for l in text.split("\n") { if l != "" { lines.push([w.clone() for w in l.split(" ")]) } }
+    let gate = std.sync.Barrier.new(lanes)
+    let ids = [i for i in 0..lanes]
+    let reports = std.tasks.par_map(ids.view_of(), |id: u64| -> Vec<str> {
+        let rep: Vec<str> = []
+        let out: Vec<u64> = []
+        let conf: Vec<f32> = []
+        for l in lines {
+            if l[0] == "observe" || l[0] == "rewind" {
+                let _ = gate.wait()
+                if id == 0 {
+                    if l[0] == "rewind" { d.rewind(number(l[1])) }
+                    else {
+                        let nt = number(l[2])
+                        let at = number(l[3])*d.width()
+                        d.observe(number(l[1]), nt, states[at..(at + nt*d.width())])
+                    }
+                }
+                let _ = gate.wait()
+                continue
+            }
+            let n = number(l[3])
+            d.propose(m, id, number(l[1]), number(l[2]), n, mut out, mut conf)
+            let same = out.len() == n && conf.len() == n
+            let off: f64 = 0.0
+            let got = ""
+            for i in 0..out.len() {
+                got = "$got ${out[i]}"
+                same = same && out[i] == number(l[4 + i])
+                if l.len() > 4 + n { off = std.f64.max(off, std.f64.abs(conf[i].to_f64() - (std.num.parse_f64(l[4 + n + i]) ?? 9.0))) }
+            }
+            // Usually off by less than 1e-5. A tie in a BF16 or FP8 rounding that falls the other way moves it
+            // more: noise of 1e-7 on the products of the reference moved its own confidences by up to 0.02.
+            rep.push("${if !same { "WRONG tokens" } else if off < limit { "ok   " } else { "WRONG confidence" }} position ${l[2]}:$got (confidence off by at most $off)")
+        }
+        rep
+    })
+    let bad: u64 = 0
+    for i in 0..reports[0].len() {
+        std.sys.Stdio.write_out("${reports[0][i]}\n")?
+        for r in reports { if r[i] != reports[0][i] || r[i].starts_with("WRONG") { bad += 1 } }
+    }
+    let c = d.tally(m)
+    bad += c.wrong
+    std.sys.Stdio.write_out("$lanes lanes, ${reports[0].len()} drafts, $bad wrong; ${c.rows} rows of the output matrix, ${c.experts} experts\n")?
+    if bad == 0 && reports[0].len() > 0 { 0 } else { 1 }
+}
+
+priv fn time(path: str, rounds: u64, pos: u64, guesses: u64) -> u8
+        needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ds.BadModel, std.sys.IoError } {
+    let r = ds.parts.Parts.open(path)?
+    let shape = r.span("markov_w1.weight")?
+    let vocab = shape.rows
+    let fc = r.span("fc.weight")?
+    let n = fc.rows
+    let len = 2*n*vocab
+    // Made-up values, the same block again and again but at an odd distance, so rows differ.
+    let block = std.bytes.Bytes.with_capacity(2000006)
+    let s: u64 = 7
+    for i in 0..1000003 { s = (s*48271) % 2147483647; block.push_u16_le(ds.num.bf((s.to_f32()/1073741824.0 - 1.0)*0.05)) }
+    let data = std.bytes.Bytes.with_capacity(2*len)
+    while data.len() < 2*len { data.push_bytes(block.view_of()[0..std.num.min(block.len(), 2*len - data.len())]) }
+    let m = stand_in(n, vocab, move data, ds.Tensor { at: 0, len, kind: ds.BF16, cols: n, rows: vocab }, ds.Tensor { at: len, len, kind: ds.BF16, cols: n, rows: vocab })?
+    let before = ds.run.peak_kb()
+    let lanes = std.tasks.Tasks.width()
+    let t0 = std.perf.now_ns()
+    let d = ds.spark.Draft.open(path, m, lanes, 4096, 32)?
+    std.sys.Stdio.write_out("loaded in ${(std.perf.now_ns() - t0)/1000000} ms: ${d.held/1000000} MB of weights, peak memory ${ds.run.peak_kb()/1000} MB, of which made-up main model ${before/1000} MB\n")?
+    if guesses == 0 || guesses > d.hp.block { std.sys.Stdio.eprintln("invalid guess count"); return 2 }
+    let states = std.bytes.Bytes.with_capacity(d.width()*(pos + rounds*3))
+    for i in 0..((pos + rounds*3)*d.width()/2) { s = (s*48271) % 2147483647; states.push_u16_le(ds.num.bf(s.to_f32()/1073741824.0 - 1.0)) }
+    d.observe(0, pos, states.view_of()[0..(pos*d.width())])
+    let gate = std.sync.Barrier.new(lanes)
+    let ids = [i for i in 0..lanes]
+    let reports = std.tasks.par_map(ids.view_of(), |id: u64| -> Vec<str> {
+        let rep: Vec<str> = []
+        let out: Vec<u64> = []
+        let conf: Vec<f32> = []
+        let at = pos
+        for k in 0..(rounds + 1) {
+            // First with the whole window new, then as in use: three tokens confirmed since.
+            if k > 0 {
+                let _ = gate.wait()
+                if id == 0 { d.observe(at, 3, states.view_of()[(at*d.width())..((at + 3)*d.width())]) }
+                at += 3
+            }
+            let _ = gate.wait()
+            let t = std.perf.now_ns()
+            d.propose(m, id, (k*977 + 5) % d.hp.vocab, at, guesses, mut out, mut conf)
+            rep.push("propose at $at, ${if k == 0 { "window" } else { "3 states" }} new: ${(std.perf.now_ns() - t)/1000} us:${for_all(out)}")
+        }
+        rep
+    })
+    for l in reports[0] { std.sys.Stdio.write_out("$l\n")? }
+    let c = d.tally(m)
+    std.sys.Stdio.write_out("a draft reads ${c.bytes/c.drafts/1000} KB: ${c.experts/c.drafts} experts, ${c.rows/c.drafts} rows and ${c.strips/c.drafts} strips of the output matrix, ${c.biases/c.drafts} of the Markov head; ${c.wrong} guesses differ\n")?
+    std.sys.Stdio.write_out("$lanes lanes, peak memory ${ds.run.peak_kb()/1000} MB\n")?
+    0
+}
+
+priv fn for_all(v: [u64]) -> str {
+    let s = ""
+    for x in v { s = "$s $x" }
+    s
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        return try {
+            if (args.len() == 6 || args.len() == 7) && args[0] == "cases" {
+                cases(args[1], args[2], args[3], args[4], number(args[5]), if args.len() > 6 { std.num.parse_f64(args[6]) ?? 0.0 } else { 0.03 })?
+            }
+            else if args.len() >= 2 && args[0] == "time" {
+                time(args[1], if args.len() > 2 { number(args[2]) } else { 3 }, if args.len() > 3 { number(args[3]) } else { 200 },
+                     if args.len() > 4 { number(args[4]) } else { 5 })?
+            } else { std.sys.Stdio.eprintln("usage: spark cases MAIN DRAFT STATES CASES BACK [LIMIT]\n       spark time DRAFT [ROUNDS [POSITION [GUESSES]]]"); 2 }
+        } catch {
+            ds.BadModel { what } => { std.sys.Stdio.eprintln("bad model: $what"); 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read a file"); 1 },
+        }
+    }
+    0
+}

@@ -1,0 +1,9 @@
+#!/bin/bash
+# Blood invokes the same driver for compilation and linking, with -- before its inputs.
+set -eu
+for arg in "$@"; do
+    case "$arg" in
+        -c|-S|-E|--version) exec clang -static "$@" ;;
+    esac
+done
+exec clang -static -Wl,-e,layer_start "$(dirname "$0")/native-start.S" "$@"

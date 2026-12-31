@@ -1,0 +1,129 @@
+namespace ds.check;
+
+// How many guesses one pass should check. A pass runs the last real token and some guesses behind it, all at
+// once, so it gives one word and one more for every right guess, up to the first wrong one. It also takes
+// longer with every token, as each reads experts of its own. The numbers come from the run itself:
+//   Pace   what a pass costs, a part that is always there and one per token, and what a draft costs;
+//   Trust  how often the guesses of one chat were right, beside what their confidence promised.
+// This decides how long a run takes, never its tokens.
+
+/// Times in us. The sums forget slowly, about the last 50 passes count.
+pub struct Pace { w: f64, n: f64, t: f64, nn: f64, nt: f64, draft: f64, state: f64 }
+
+pub fn Pace.new() -> Pace { Pace { w: 0.0, n: 0.0, t: 0.0, nn: 0.0, nt: 0.0, draft: 0.0, state: 0.0 } }
+
+/// A pass of so many tokens took so long.
+pub fn Pace.add(mut p: Pace, tokens: u64, ns: u64) {
+    let n = tokens.to_f64()
+    let t = ns.to_f64()/1000.0
+    p.w = p.w*0.98 + 1.0
+    p.n = p.n*0.98 + n
+    p.t = p.t*0.98 + t
+    p.nn = p.nn*0.98 + n*n
+    p.nt = p.nt*0.98 + n*t
+}
+
+/// A first draft or a retry after resting can have a whole window of states to fuse.
+/// In steady decode there is one new state per emitted token, not one window per draft.
+pub fn Pace.drafted(mut p: Pace, ns: u64, catchup: u64, states: u64) {
+    let work = if states > 0 { std.num.min(ns, catchup) } else { 0 }
+    if states > 0 {
+        let each = work.to_f64()/(1000.0*states.to_f64())
+        p.state = if p.state == 0.0 { each } else { p.state*0.9 + each*0.1 }
+    }
+    let t = (ns - work).to_f64()/1000.0
+    p.draft = if p.draft == 0.0 { t } else { p.draft*0.9 + t*0.1 }
+}
+
+/// What every pass costs, and what a token adds. Before passes of different sizes were seen, a token adds
+/// 30% of a pass with one token; that guess counts as much as a few passes.
+pub fn Pace.line(p: Pace) -> (f64, f64) {
+    if p.w == 0.0 { return (0.7, 0.3) }
+    let n = p.n/p.w
+    let t = p.t/p.w
+    let usual = 0.3*t/(0.7 + 0.3*n)
+    let each = (p.nt - p.n*t + 4.0*usual)/(p.nn - p.n*n + 4.0)
+    let low = usual*0.1
+    let high = t/n
+    each = if each < low { low } else if each > high { high } else { each }
+    (t - each*n, each)
+}
+
+/// How many of the guesses to check: chances[k] says how likely guess k and all before it are right. chats share
+/// the pass. Also what this gives beside a pass without a guess and without a draft: above 1 it is faster.
+pub fn Pace.best(p: Pace, chances: [f64], chats: u64, drafting: bool) -> (u64, f64) {
+    let (always, each) = p.line()
+    let base = always/std.num.max(chats, 1u64).to_f64()
+    let draft = if drafting { p.draft } else { 0.0 }
+    let state = if drafting { p.state } else { 0.0 }
+    let gain = 1.0
+    let most = 1.0/(base + each + draft + state)
+    let count: u64 = 0
+    for k in 0..chances.len() {
+        gain += chances[k]
+        let rate = gain/(base + each*(k + 2).to_f64() + draft + gain*state)
+        if rate > most { most = rate; count = k + 1 }
+    }
+    (count, most*(base + each))
+}
+
+pub struct Trust {
+    right: f64      // guesses of the drafter that were right, of late
+    hoped: f64      // how many its confidence promised
+    hits: f64       // of the lookup
+    tries: f64
+    worth: f64      // what a draft gave of late, beside none
+    rest: u64       // passes since the last draft
+}
+
+/// Without a draft for so many passes, the next one gets one, as the text may have changed.
+priv const REST: u64 = 16
+
+pub fn Trust.new() -> Trust { Trust { right: 2.0, hoped: 2.0, hits: 1.5, tries: 2.0, worth: 1.2, rest: 0 } }
+
+/// Of guesses of the drafter that should have been right hoped times, right were.
+pub fn Trust.spark(mut t: Trust, right: u64, hoped: f64) {
+    t.right = t.right*0.95 + right.to_f64()
+    t.hoped = t.hoped*0.95 + hoped
+}
+
+pub fn Trust.lookup(mut t: Trust, right: u64, missed: bool) {
+    t.hits = t.hits*0.95 + right.to_f64()
+    t.tries = t.tries*0.95 + right.to_f64() + (if missed { 1.0 } else { 0.0 })
+}
+
+/// From the confidence of each guess, given that those before it are right, to the chances for Pace.best.
+pub fn Trust.of_spark(t: Trust, sure: [f64]) -> Vec<f64> {
+    let scale = (t.right + 1.0)/(t.hoped + 1.0)
+    let all = 1.0
+    let out: Vec<f64> = []
+    for s in sure {
+        all *= s
+        let v = all*scale
+        out.push(if v > 0.98 { 0.98 } else { v })
+    }
+    out
+}
+
+pub fn Trust.of_lookup(mut t: Trust, count: u64) -> Vec<f64> {
+    let each = (t.hits + 0.75)/(t.tries + 1.0)
+    let all = 1.0
+    let out: Vec<f64> = []
+    for k in 0..count { all *= each; out.push(all) }
+    out
+}
+
+/// A match of the lookup was not worth a check: bad luck is forgotten in time.
+pub fn Trust.passed(mut t: Trust) {
+    t.hits = t.hits*0.97 + 0.03*1.5
+    t.tries = t.tries*0.97 + 0.03*2.0
+}
+
+/// Whether to draft for the next pass.
+pub fn Trust.drafts(mut t: Trust) -> bool {
+    if t.worth < 1.0 && t.rest < REST { t.rest += 1; return false }
+    t.rest = 0
+    true
+}
+
+pub fn Trust.gave(mut t: Trust, worth: f64) { t.worth = t.worth*0.75 + worth*0.25 }

@@ -1,0 +1,1 @@
+Package { ffi: Ffi { symbols: ["sched_setaffinity","sched_getcpu"] }, name: "ds", entry: "ds.run.main", deps: [Dep { name: "gguf", source: .Blood }] }

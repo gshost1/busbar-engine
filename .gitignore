@@ -1,0 +1,14 @@
+build/
+build-*/
+.cache/
+*.o
+*.a
+*.so
+*.dylib
+*.gguf
+*.safetensors
+.DS_Store
+third_party/llama.cpp/
+/.local/
+__pycache__/
+*.pyc

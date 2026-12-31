@@ -1,0 +1,256 @@
+namespace ds.fq;
+
+// One immutable lookup per active dictionary, shared by every loader task.
+pub struct PairBooks {
+    four: Vec<u8>
+    three: Vec<u8>
+}
+
+pub fn pair_books(kind: u32) -> PairBooks {
+    PairBooks {
+        four: if ds.num.pair_kind(kind) { pair_cells(PAIR4) } else { [] },
+        three: if kind == ds.num.MIX344 { pair_cells(PAIR3) } else { [] },
+    }
+}
+
+// Same five scales, cell rounding and tie order as quant_pairs. Keep the winning
+// indices and scale directly, without a round trip through BF16.
+@overflow(wrap)
+priv fn encode_pair(raw: [u8], table: [i8], unit: f32, cells: [u8], mut codes: [u8]) -> u8 {
+    let p = [0.0f32;16]
+    let q = [0.0f32;16]
+    let sq = 0.0f32
+    for i in 0..16 {
+        p[i] = ds.num.wbf(raw,4*i)
+        q[i] = ds.num.wbf(raw,4*i+2)
+        sq += p[i]*p[i] + q[i]*q[i]
+    }
+    let first = (((std.f32.sqrt(sq/32.0)*unit).to_bits().to_i64() + 0x80000) >> 20) - 768
+    let best = std.f32.from_bits(0x7f800000)
+    let scale = 0u8
+    let trial = [0u8;16]
+    let at = [0.0f32; 16]
+    let a = [0.0f32; 16]
+    let b = [0.0f32; 16]
+    for d in 0..5 {
+        let byte = std.num.clamp(first + d.to_i64() - 2, 0i64, 255i64)
+        let s = std.simd.f32x8.splat(std.f32.from_bits((byte.to_u32() << 20) + (96u32 << 23)))
+        // The cell number is exact in a float, and adding 2^23 leaves it in the low bits.
+        let side = std.simd.f32x8.splat(401.0)
+        let zero = std.simd.f32x8.splat(80400.0 + 8388608.0)
+        for k in 0..2 {
+            let x = whole(std.simd.f32x8.load_slice(p, 8*k)/s)
+            let y = whole(std.simd.f32x8.load_slice(q, 8*k)/s)
+            (x*side + y + zero).store_slice(mut at, 8*k)
+        }
+        for i in 0..16 {
+            let code = cells[(at[i].to_bits() & 0x7fffff).to_u64()].to_u64()
+            trial[i] = code.to_u8()
+            a[i] = table[2*code].to_f32()
+            b[i] = table[2*code+1].to_f32()
+        }
+        let miss = std.simd.f32x8.splat(0.0)
+        for k in 0..2 {
+            let x = std.simd.f32x8.load_slice(a, 8*k)*s
+            let y = std.simd.f32x8.load_slice(b, 8*k)*s
+            let e = std.simd.f32x8.load_slice(p, 8*k) - x
+            let f = std.simd.f32x8.load_slice(q, 8*k) - y
+            miss = miss + (e*e + f*f)
+        }
+        let sum = miss.reduce_add()
+        if sum < best {
+            best = sum
+            scale = byte.to_u8()
+            for i in 0..16 { codes[i] = trial[i] }
+        }
+    }
+    scale
+}
+
+// The first three vectors hold six low bits apiece. Their unused top
+// bits hold successive two-bit fields of the fourth vector.
+@overflow(wrap)
+priv fn pack_strip(raw: [u8], n: u64, three: bool, table: [i8], cells: [u8], mut w: [u8]) {
+    let size = if three { 192u64 } else { 256u64 }
+    let unit = std.f32.from_bits(if three { PAIR3_UNIT } else { PAIR4_UNIT })
+    let c = [0u8;16]
+    for r in 0..16 {
+        for k in 0..n/32 {
+            let at = 2*r*n+64*k
+            w[size*(n/32)+16*k+r] = encode_pair(raw[at..at+64],table,unit,cells,mut c)
+            for i in 0..4 {
+                let j = size*k+4*r+i
+                if three {
+                    w[j] = c[i] | (c[12+i]<<6)
+                    w[j+64] = c[4+i] | ((c[12+i]&12)<<4)
+                    w[j+128] = c[8+i] | ((c[12+i]&48)<<2)
+                } else {
+                    for v in 0..4 { w[j+64*v] = c[4*v+i] }
+                }
+            }
+        }
+    }
+}
+
+pub fn pair_band(raw: [u8], n: u64, row: u64, kind: u32, head: u64, rot: u64, books: PairBooks) -> Vec<u8> {
+    let a = kind == ds.num.MIX344 && row%head < head-rot
+    let b = kind == ds.num.MIX344 && (row+16)%head < head-rot
+    let mid = n/32*(if a { 208u64 } else { 272u64 })
+    let end = mid+n/32*(if b { 208u64 } else { 272u64 })
+    let w = Vec.filled<u8>(end,0)
+    for i in 0..2 {
+        let src = raw[32*n*i..32*n*(i+1)]
+        let start = if i == 0 { 0u64 } else { mid }
+        let stop = if i == 0 { mid } else { end }
+        if (if i == 0 { a } else { b }) {
+            pack_strip(src,n,true,PAIR3,books.three,mut w[start..stop])
+        } else { pack_strip(src,n,false,PAIR4,books.four,mut w[start..stop]) }
+    }
+    w
+}
+
+priv fn broadcast(v: i32) -> simd<i8,64> {
+    let b = [0u8;64]
+    std.simd.i32x16.splat(v).store(mut b,0)
+    std.simd.i8x64.load(b,0)
+}
+
+@inline(always)
+priv fn ints(v: i32) -> simd<i32,16> { std.simd.i32x16.splat(v) }
+
+@inline(always)
+priv fn dense_floats(x: simd<i32,16>) -> simd<f32,16> {
+    let v = x.to_array()
+    std.simd.f32x16.from_array([
+        v[0].to_f32(),v[1].to_f32(),v[2].to_f32(),v[3].to_f32(),
+        v[4].to_f32(),v[5].to_f32(),v[6].to_f32(),v[7].to_f32(),
+        v[8].to_f32(),v[9].to_f32(),v[10].to_f32(),v[11].to_f32(),
+        v[12].to_f32(),v[13].to_f32(),v[14].to_f32(),v[15].to_f32()])
+}
+
+@inline(always)
+priv fn shifted(w: simd<u8,64>, down: i32) -> simd<u8,64> {
+    let bytes = [0u8;64]
+    w.store(mut bytes,0)
+    let v = std.simd.i32x16.load(bytes,0)
+    (if down>=0 { v>>ints(down) } else { v<<ints(-down) }).store(mut bytes,0)
+    std.simd.u8x64.load(bytes,0)
+}
+
+// Keep the token loop constant inside the dot product, even though Blood
+// keeps the VBMI strip out of line.
+@inline(always)
+@overflow(wrap)
+priv fn pair_dot(tn: u64, n: u64, q: [u8], j: u64, e: simd<u8,64>, o: simd<u8,64>, mut a: [simd<i32,16>;8]) {
+    for t in 0..tn {
+        let at = t*n+j
+        a[t] = std.simd.u8x64.usdot(a[t],e,broadcast(std.bytes.load_u32_le(q,at).to_i32()))
+        a[t] = std.simd.u8x64.usdot(a[t],o,broadcast(std.bytes.load_u32_le(q,at+16).to_i32()))
+    }
+}
+
+// Decode each vector once
+// for the entire tile. quantize_input supplies the NEGATIVE activation sum.
+@overflow(wrap)
+@target_feature(x86: "avx512_vbmi")
+priv fn pair_strip(three: bool, tn: u64, w: [u8], n: u64, even: [u8], odd: [u8],
+                   q: [u8], unit: [f32], sum: [i32], out: [std.sync.Atomic<u32>], base: u64, stride: u64) {
+    let blocks = n/32
+    let size = if three { 192u64 } else { 256u64 }
+    let acc = [std.simd.f32x16.splat(0.0);8]
+    for k in 0..blocks {
+        let j = k*size
+        let a = [ints(0);8]
+        for t in 0..tn { a[t] = ints(sum[t*blocks+k]*128) }
+        let x = std.simd.u8x64.load_ahead(w,j)
+        let y = std.simd.u8x64.load_ahead(w,j+64)
+        let z = std.simd.u8x64.load_ahead(w,j+128)
+        // shifted uses signed dword shifts. Mask after shifting so the sign
+        // extension at the fourth byte cannot leak into the other fields.
+        let last = if three {
+            (shifted(x,6)&std.simd.u8x64.splat(3)) |
+            (shifted(y,4)&std.simd.u8x64.splat(12)) |
+            (shifted(z,2)&std.simd.u8x64.splat(48))
+        } else { std.simd.u8x64.load_ahead(w,j+192) }
+        let indices = [x,y,z,last]
+        for v in 0..4 {
+            let idx = if three { indices[v]&std.simd.u8x64.splat(63) } else { indices[v] }
+            let e0 = std.simd.u8x64.load(even,0)
+            let o0 = std.simd.u8x64.load(odd,0)
+            // Blood swizzle only addresses 16 bytes. Equal perm2 operands
+            // select from 64 bytes with a single VBMI permutation.
+            let e = if three { std.simd.u8x64.perm2(e0,idx,e0) } else {
+                let low = std.simd.u8x64.perm2(e0,idx,std.simd.u8x64.load(even,64))
+                let high = std.simd.u8x64.perm2(std.simd.u8x64.load(even,128),idx,std.simd.u8x64.load(even,192))
+                std.simd.u8x64.select(idx >= std.simd.u8x64.splat(128),high,low)
+            }
+            let o = if three { std.simd.u8x64.perm2(o0,idx,o0) } else {
+                let low = std.simd.u8x64.perm2(o0,idx,std.simd.u8x64.load(odd,64))
+                let high = std.simd.u8x64.perm2(std.simd.u8x64.load(odd,128),idx,std.simd.u8x64.load(odd,192))
+                std.simd.u8x64.select(idx >= std.simd.u8x64.splat(128),high,low)
+            }
+            let col = 32*k+4*v
+            if tn == 1 { pair_dot(1,n,q,col,e,o,mut a) }
+            else if tn == 2 { pair_dot(2,n,q,col,e,o,mut a) }
+            else if tn == 4 { pair_dot(4,n,q,col,e,o,mut a) }
+            else { pair_dot(8,n,q,col,e,o,mut a) }
+        }
+        let off = size*blocks+16*k
+        let s = w[off..off+16]
+        let wide = std.simd.i32x16.from_array([
+            s[0].to_i32(),s[1].to_i32(),s[2].to_i32(),s[3].to_i32(),
+            s[4].to_i32(),s[5].to_i32(),s[6].to_i32(),s[7].to_i32(),
+            s[8].to_i32(),s[9].to_i32(),s[10].to_i32(),s[11].to_i32(),
+            s[12].to_i32(),s[13].to_i32(),s[14].to_i32(),s[15].to_i32()])
+        let bytes = [0u8;64]
+        ((wide<<ints(20))+ints(96<<23)).store(mut bytes,0)
+        let f = std.simd.f32x16.load(bytes,0)
+        for t in 0..tn {
+            acc[t] = std.simd.f32x16.fma(dense_floats(a[t])*std.simd.f32x16.splat(unit[t*blocks+k]),f,acc[t])
+        }
+    }
+    for t in 0..tn {
+        let result = acc[t].to_array()
+        for i in 0..16 { out[base+t*stride+i].store(result[i].to_bits(),.Relaxed) }
+    }
+}
+
+pub fn pair_rows(d: [u8], t: ds.Tensor, q: [u8], unit: [f32], sum: [i32], nt: u64, lo: u64, hi: u64,
+                 out: [std.sync.Atomic<u32>], base: u64, stride: u64) {
+    assert lo%16 == 0 && hi%16 == 0 && nt <= 32
+    let n = t.cols
+    let mixed = t.kind != ds.num.PAIR4
+    let head = if mixed { ((t.kind>>8)&255).to_u64() } else { 1u64 }
+    let nope = if mixed { head-(t.kind&255).to_u64() } else { 0u64 }
+    let even = [0u8;320]
+    let odd = [0u8;320]
+    for i in 0..256 {
+        even[i] = (PAIR4[2*i].to_i32()+128).to_u8()
+        odd[i] = (PAIR4[2*i+1].to_i32()+128).to_u8()
+    }
+    if mixed {
+        for i in 0..64 {
+            even[i+256] = (PAIR3[2*i].to_i32()+128).to_u8()
+            odd[i+256] = (PAIR3[2*i+1].to_i32()+128).to_u8()
+        }
+    }
+    for r in lo/16..hi/16 {
+        let three = r%head < nope
+        let prior = (r/head)*nope + std.num.min(r%head,nope)
+        let at = t.at+(272*r-64*prior)*(n/32)
+        let size = (if three { 208u64 } else { 272u64 })*(n/32)
+        let w = d[at..at+size]
+        let i = 0u64
+        while i < nt {
+            let left = nt-i
+            let count = if left >= 8 { 8u64 } else if left >= 4 { 4u64 } else if left >= 2 { 2u64 } else { 1u64 }
+            let x = q[i*n..(i+count)*n]
+            let u = unit[i*n/32..(i+count)*n/32]
+            let s = sum[i*n/32..(i+count)*n/32]
+            let dst = base+16*r+i*stride
+            let start = if three { 256u64 } else { 0u64 }
+            pair_strip(three,count,w,n,even[start..],odd[start..],x,u,s,out,dst,stride)
+            i += count
+        }
+    }
+}

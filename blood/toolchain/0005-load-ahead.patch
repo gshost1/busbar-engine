@@ -1,0 +1,364 @@
+diff --git a/compiler/asm/native/intrinsics.blood b/compiler/asm/native/intrinsics.blood
+index e780e28..470cf6d 100644
+--- a/compiler/asm/native/intrinsics.blood
++++ b/compiler/asm/native/intrinsics.blood
+@@ -409,16 +409,16 @@ fn NativeCode.lane_op(mut c: NativeCode, b: NativeBody, dst: Option<u32>, ty: u3
+     let count: u64 = match kind {
+         .Select | .Alignr | .Fma | .UDot | .SDot | .UsDot | .Perm2 | .BfDot => 3
+         .ReduceAdd | .PopCount | .Movemask | .WidenU8 | .WidenI8 => 1
+-        .Load | .LoadSlice | .Store | .StoreSlice | .SatAdd | .SatSub | .Swizzle | .Madd | .Compress => 2
++        .Load | .LoadAhead | .LoadNta | .LoadSlice | .Store | .StoreSlice | .SatAdd | .SatSub | .Swizzle | .Madd | .Compress => 2
+     }
+     if args.len() != count { fail NativeGap.Inst(.LaneArgs) }
+     let a = args[0]
+-    if kind is .Load | .LoadSlice | .Store | .StoreSlice {
++    if kind is .Load | .LoadAhead | .LoadNta | .LoadSlice | .Store | .StoreSlice {
+         if kind.stores_place() {
+             let .Some(p) = place else { fail NativeGap.Inst(.LanePlace) }
+             c.sequence(b, p)?
+         } else { c.seq_reg(b, a)? }
+-        let bytes = kind is .Load | .Store
++        let bytes = kind is .Load | .LoadAhead | .LoadNta | .Store
+         c.element(b, args[1], bounds, if bytes { v.w * v.n } else { v.w }, if bytes { 1 } else { v.n })?
+         if kind.stores_place() { c.copy_to(b, .Ptr, 0, a)?; return }
+     }
+@@ -426,9 +426,9 @@ fn NativeCode.lane_op(mut c: NativeCode, b: NativeBody, dst: Option<u32>, ty: u3
+     match kind {
+         .Perm2 | .BfDot => fail NativeGap.Inst(.WideIsa)
+         .Store | .StoreSlice => fail NativeGap.Inst(.LaneStoreResult)
+-        .Load | .LoadSlice => {
++        .Load | .LoadAhead | .LoadNta | .LoadSlice => {
+             c.copy_from(b, d, .Ptr, 0)?
+-            if v.mask && kind is .Load {
++            if v.mask && kind is .Load | .LoadAhead | .LoadNta {
+                 let top = c.lane_start(v, 0)
+                 c.read(.Acc, .A4, b.reg(d), 1)
+                 c.zero_flags(.Acc)
+diff --git a/compiler/bir/bir_ops_gen.blood b/compiler/bir/bir_ops_gen.blood
+index ec9063d..d11b5fd 100644
+--- a/compiler/bir/bir_ops_gen.blood
++++ b/compiler/bir/bir_ops_gen.blood
+@@ -252,7 +252,7 @@ pub enum LayoutQuery { Size, Align, FieldOffset { @compiler.BirIds(role: "plain"
+ @derive(Eq, bind.Pack, Copy)
+ pub enum LaneOpKind {
+     Load, LoadSlice, Store, Movemask, Select, Swizzle, Alignr, Fma, SatAdd, SatSub, ReduceAdd, PopCount, StoreSlice,
+-    UDot, SDot, Madd, WidenU8, WidenI8, UsDot, Compress, Perm2, BfDot,
++    UDot, SDot, Madd, WidenU8, WidenI8, UsDot, Compress, Perm2, BfDot, LoadAhead, LoadNta,
+ }
+ 
+ /// Whether this lane kind writes through a place, stated once so the verifier and the emitter
+@@ -261,7 +261,7 @@ pub enum LaneOpKind {
+ pub fn LaneOpKind.stores_place(k: LaneOpKind) -> bool {
+     match k {
+         LaneOpKind.Store | LaneOpKind.StoreSlice => true,
+-        LaneOpKind.Load | LaneOpKind.LoadSlice | LaneOpKind.Movemask | LaneOpKind.Select | LaneOpKind.Swizzle
++        LaneOpKind.Load | .LoadAhead | .LoadNta | LaneOpKind.LoadSlice | LaneOpKind.Movemask | LaneOpKind.Select | LaneOpKind.Swizzle
+         | LaneOpKind.Alignr | LaneOpKind.Fma | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.ReduceAdd
+         | LaneOpKind.PopCount | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8
+         | LaneOpKind.WidenI8 | .Perm2 | .BfDot | LaneOpKind.UsDot | LaneOpKind.Compress => false
+diff --git a/compiler/cfg/emit_bir_ops/intrinsics.blood b/compiler/cfg/emit_bir_ops/intrinsics.blood
+index c73d90a..1953648 100644
+--- a/compiler/cfg/emit_bir_ops/intrinsics.blood
++++ b/compiler/cfg/emit_bir_ops/intrinsics.blood
+@@ -70,7 +70,7 @@ priv fn intr_family(row: blood.intrinsics.IntrinsicId) -> IntrFamily {
+         | blood.intrinsics.IntrinsicId.SimdStoreSlice | blood.intrinsics.IntrinsicId.SimdUdot
+         | blood.intrinsics.IntrinsicId.SimdSdot | blood.intrinsics.IntrinsicId.SimdMadd
+         | blood.intrinsics.IntrinsicId.SimdWidenU8 | blood.intrinsics.IntrinsicId.SimdWidenI8
+-        | .SimdPerm2 | .SimdBfDot | blood.intrinsics.IntrinsicId.SimdUsdot | blood.intrinsics.IntrinsicId.SimdCompress => IntrFamily.Simd
++        | .SimdPerm2 | .SimdBfDot | .SimdLoadAhead | .SimdLoadNta | blood.intrinsics.IntrinsicId.SimdUsdot | blood.intrinsics.IntrinsicId.SimdCompress => IntrFamily.Simd
+         blood.intrinsics.IntrinsicId.CellDropAt | blood.intrinsics.IntrinsicId.CellLoadAt | blood.intrinsics.IntrinsicId.CellStoreAt
+         | blood.intrinsics.IntrinsicId.ParkU32 | blood.intrinsics.IntrinsicId.RtAlloc
+         | blood.intrinsics.IntrinsicId.RtAtomicAddI64 | blood.intrinsics.IntrinsicId.RtAtomicLoadU64
+@@ -583,6 +583,12 @@ priv fn write_simd_intrinsic(env: WriteEnv, g: Cfg, dst: u32, row: blood.intrins
+         blood.intrinsics.IntrinsicId.SimdLoad => {
+             compiler.BirOp.LaneOp { dst: Option.Some(dst), ty: dt, kind: compiler.LaneOpKind.Load, args: [write_arg(args[0])?, write_arg(args[1])?], place: Option.None, bounds: compiler.Bounds.Checked }
+         }
++        blood.intrinsics.IntrinsicId.SimdLoadAhead => {
++            compiler.BirOp.LaneOp { dst: Option.Some(dst), ty: dt, kind: compiler.LaneOpKind.LoadAhead, args: [write_arg(args[0])?, write_arg(args[1])?], place: Option.None, bounds: compiler.Bounds.Checked }
++        }
++        blood.intrinsics.IntrinsicId.SimdLoadNta => {
++            compiler.BirOp.LaneOp { dst: Option.Some(dst), ty: dt, kind: compiler.LaneOpKind.LoadNta, args: [write_arg(args[0])?, write_arg(args[1])?], place: Option.None, bounds: compiler.Bounds.Checked }
++        }
+         blood.intrinsics.IntrinsicId.SimdLoadSlice => {
+             compiler.BirOp.LaneOp { dst: Option.Some(dst), ty: dt, kind: compiler.LaneOpKind.LoadSlice, args: [write_arg(args[0])?, write_arg(args[1])?], place: Option.None, bounds: compiler.Bounds.Checked }
+         }
+diff --git a/compiler/check/contracts/requires.blood b/compiler/check/contracts/requires.blood
+index 127daef..266cf94 100644
+--- a/compiler/check/contracts/requires.blood
++++ b/compiler/check/contracts/requires.blood
+@@ -12,7 +12,7 @@ pub fn predicate_read(op: str, context: PredicateContext) -> bool {
+         "lend" | "load_u32_le" | "load_u64_le" => true
+         "popcount" | "leading_zeros" | "trailing_zeros" | "swap_bytes" | "rotate_left" | "rotate_right" => true
+         "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "mul_hi" | "clmul_u64" | "carrying_add" | "borrowing_sub" => true
+-        "simd_load" | "simd_load_slice" | "simd_lane" | "simd_movemask" | "simd_splat"
++        "simd_load" | "simd_load_ahead" | "simd_load_no_l3" | "simd_load_slice" | "simd_lane" | "simd_movemask" | "simd_splat"
+         | "simd_select" | "simd_swizzle" | "simd_alignr" | "simd_fma" | "simd_sat_add"
+         | "simd_sat_sub" | "simd_reduce_add" | "simd_popcount" | "simd_from_array" | "simd_to_array"
+         | "simd_udot" | "simd_sdot" | "simd_usdot" | "simd_perm2" | "simd_bfdot" | "simd_compress" | "simd_madd" | "simd_widen_u8" | "simd_widen_i8" => true
+diff --git a/compiler/codegen/frame_layout.blood b/compiler/codegen/frame_layout.blood
+index bc942c1..df1a1aa 100644
+--- a/compiler/codegen/frame_layout.blood
++++ b/compiler/codegen/frame_layout.blood
+@@ -471,7 +471,7 @@ priv fn fl_op_reads_raw_mem(op: BirOp) -> bool {
+         BirOp.AtomicLoad { target, .. }
+         | BirOp.AtomicRmw { target, .. }
+         | BirOp.AtomicCmpXchg { target, .. } => target is AtomTarget.Addr,
+-        BirOp.LaneOp { kind, .. } => kind is LaneOpKind.Load || kind is LaneOpKind.LoadSlice,
++        BirOp.LaneOp { kind, .. } => kind is LaneOpKind.Load || kind is LaneOpKind.LoadAhead || kind is LaneOpKind.LoadNta || kind is LaneOpKind.LoadSlice,
+         _ => false,
+     }
+ }
+diff --git a/compiler/drive/profile/types_prove.blood b/compiler/drive/profile/types_prove.blood
+index bd240de..6cff2cb 100644
+--- a/compiler/drive/profile/types_prove.blood
++++ b/compiler/drive/profile/types_prove.blood
+@@ -895,7 +895,7 @@ priv fn prove_binary_site(op: compiler.BirBinOp) -> Option<(str, bool)> {
+ /// The `--prove` label of a memory-shaped lane op (`simd_load`/`simd_store`), or `None` for the rest.
+ priv fn prove_lane_site(kind: compiler.LaneOpKind) -> Option<str> {
+     match kind {
+-        compiler.LaneOpKind.Load | compiler.LaneOpKind.LoadSlice => Option.Some("simd_load"),
++        compiler.LaneOpKind.Load | compiler.LaneOpKind.LoadAhead | compiler.LaneOpKind.LoadNta | compiler.LaneOpKind.LoadSlice => Option.Some("simd_load"),
+         compiler.LaneOpKind.Store | compiler.LaneOpKind.StoreSlice => Option.Some("simd_store"),
+         _ => Option.None,
+     }
+diff --git a/compiler/eval/interp_simd.blood b/compiler/eval/interp_simd.blood
+index 1fa4d13..c4e75c9 100644
+--- a/compiler/eval/interp_simd.blood
++++ b/compiler/eval/interp_simd.blood
+@@ -206,7 +206,7 @@ priv fn simd_read_vals(h: Heap, v: Val, start: u64, count: u64) -> Vec<Val> fail
+ /// Evaluates `BirOp.LaneOp` matching LLVM vector semantics lane-for-lane.
+ priv fn eval_lane_op(m: compiler.BirModule, dst: Option<u32>, ty: u32, kind: compiler.LaneOpKind, args: Vec<u32>, place: Option<compiler.BirPlace>, bounds: compiler.Bounds, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+     match kind {
+-        .Load | .LoadSlice => {
++        .Load | .LoadAhead | .LoadNta | .LoadSlice => {
+             let is_slice = kind is .LoadSlice
+             let label = if is_slice { "lane load_slice" } else { "lane load" }
+             let .Some(d) = dst else { fail Gap { what: "$label missing dst" } }
+diff --git a/compiler/ir/intrinsics.blood b/compiler/ir/intrinsics.blood
+index 42c1f8f..11b080a 100644
+--- a/compiler/ir/intrinsics.blood
++++ b/compiler/ir/intrinsics.blood
+@@ -263,7 +263,7 @@ pub enum IntrinsicId {
+     /// to `OffsetOf<T>(field_idx: u64)` so CFG operands match `Slot.Index` / `Want.Index`. Appended
+     /// after `VolatileStoreAt` so existing `IntrinsicId` wire ordinals stay unchanged.
+     OffsetOf,
+-    SimdPerm2, SimdBfDot,
++    SimdPerm2, SimdBfDot, SimdLoadAhead, SimdLoadNta,
+ }
+ 
+ pub struct Row {
+@@ -485,6 +485,8 @@ priv const ROW_BORROWING_SUB: Row = Row { id: IntrinsicId.BorrowingSub, total: t
+ priv const ROW_VOLATILE_ZERO_SLICE: Row = Row { id: IntrinsicId.VolatileZeroSlice, total: true, deterministic: true, result: Slot.Unit, args: [Slot.BufWrite], writes_elements: true, types: [Want.Slice], ret: Want.Unit }
+ priv const ROW_SIMD_USDOT: Row = Row { id: IntrinsicId.SimdUsdot, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView, Slot.AnyView], types: [Want.SimdAny, Want.SimdAny, Want.SimdAny], ret: Want.SimdAny }
+ priv const ROW_SIMD_PERM2: Row = Row { id: IntrinsicId.SimdPerm2, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView, Slot.AnyView], types: [Want.SimdAny, Want.SimdAny, Want.SimdAny], ret: Want.SimdAny }
++priv const ROW_SIMD_LOAD_AHEAD: Row = Row { id: IntrinsicId.SimdLoadAhead, total: false, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView], transient: true, types: [Want.ByteSlice, Want.Index], ret: Want.Simd }
++priv const ROW_SIMD_LOAD_NTA: Row = Row { id: IntrinsicId.SimdLoadNta, total: false, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView], transient: true, types: [Want.ByteSlice, Want.Index], ret: Want.Simd }
+ priv const ROW_SIMD_BFDOT: Row = Row { id: IntrinsicId.SimdBfDot, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView, Slot.AnyView], types: [Want.SimdAny, Want.SimdAny, Want.SimdAny], ret: Want.SimdAny }
+ priv const ROW_SIMD_COMPRESS: Row = Row { id: IntrinsicId.SimdCompress, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView], types: [Want.Simd, Want.SimdMask], ret: Want.Simd }
+ priv const ROW_UNWIND_BEGIN: Row = Row { id: IntrinsicId.UnwindBegin, total: true, deterministic: true, result: Slot.Absent, args: [], types: [], ret: Want.IWord { bits: 32 } }
+@@ -499,7 +501,7 @@ priv const ROW_VOLATILE_LOAD_AT: Row = Row { id: .VolatileLoadAt, total: false,
+ priv const ROW_VOLATILE_STORE_AT: Row = Row { id: .VolatileStoreAt, total: false, deterministic: false, result: .Absent, args: [.AnyView, .AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Index, .Uint], ret: .Unit }
+ priv const ROW_OFFSET_OF: Row = Row { id: .OffsetOf, total: true, deterministic: true, result: .Index, args: [.Index], transient: true, target_abi: true, types: [.Index], ret: .Index }
+ 
+-pub const ROWS: [Row; 174] = [
++pub const ROWS: [Row; 176] = [
+     ROW_SIZE_OF, ROW_ALIGN_OF, ROW_ATOMIC_ADDR, ROW_ATOMIC_COMPARE_EXCHANGE, ROW_ATOMIC_COMPARE_EXCHANGE_AT, ROW_ATOMIC_FENCE,
+     ROW_ATOMIC_FETCH_ADD, ROW_ATOMIC_FETCH_ADD_AT, ROW_ATOMIC_FETCH_AND, ROW_ATOMIC_FETCH_AND_AT, ROW_ATOMIC_FETCH_OR, ROW_ATOMIC_FETCH_OR_AT,
+     ROW_ATOMIC_FETCH_SUB, ROW_ATOMIC_FETCH_SUB_AT, ROW_ATOMIC_INTO_INNER, ROW_ATOMIC_LOAD, ROW_ATOMIC_LOAD_AT, ROW_ATOMIC_STORE,
+@@ -532,7 +534,7 @@ pub const ROWS: [Row; 174] = [
+     ROW_CPU_HAS, ROW_INTERRUPT_TAKE,
+     ROW_BUF_PUSH_WITHIN_CAP, ROW_SLICE_SPLIT_AT_MUT,
+     ROW_VOLATILE_LOAD_AT, ROW_VOLATILE_STORE_AT,
+-    ROW_OFFSET_OF, ROW_SIMD_PERM2, ROW_SIMD_BFDOT,
++    ROW_OFFSET_OF, ROW_SIMD_PERM2, ROW_SIMD_BFDOT, ROW_SIMD_LOAD_AHEAD, ROW_SIMD_LOAD_NTA,
+ ]
+ 
+ /// Packed copy metadata word per intrinsic row, derived at compile time from `ROWS` so
+@@ -550,11 +552,11 @@ priv const META_TOTAL: u64 = 1 << 8
+ priv const META_DETERMINISTIC: u64 = 1 << 9
+ priv const META_TARGET_ABI: u64 = 1 << 10
+ 
+-priv const ROW_META: [u64; 174] = {
+-    let out: [u64; 174] = [0; 174]
++priv const ROW_META: [u64; 176] = {
++    let out: [u64; 176] = [0; 176]
+     let rows = ROWS
+     let _ = out[if rows.len == out.len { 0 } else { out.len }]
+-    for k in 0..174 {
++    for k in 0..176 {
+         let r = rows[k]
+         let argc = r.args.len()
+         let _ = out[if argc <= 10 { 0 } else { out.len }]
+@@ -584,8 +586,8 @@ priv const ROW_META: [u64; 174] = {
+ 
+ /// Pure copy 1-byte ordinal-to-id table derived at compile time from `ROWS`, so `from_ordinal`
+ /// reads `.rodata` directly without copying or retaining the non-copy `ROWS` array.
+-priv const ROW_IDS: [IntrinsicId; 174] = {
+-    let out: [IntrinsicId; 174] = [.SizeOf; 174]
++priv const ROW_IDS: [IntrinsicId; 176] = {
++    let out: [IntrinsicId; 176] = [.SizeOf; 176]
+     let rows = ROWS
+     let _ = out[if rows.len == out.len { 0 } else { out.len }]
+     for k in 0..out.len {
+@@ -669,7 +671,7 @@ pub fn row_at(id: IntrinsicId) -> Row {
+         IntrinsicId.RtBindBorrow => ROW_RT_BIND_BORROW,
+         IntrinsicId.CarryingAdd => ROW_CARRYING_ADD, IntrinsicId.BorrowingSub => ROW_BORROWING_SUB,
+         IntrinsicId.VolatileZeroSlice => ROW_VOLATILE_ZERO_SLICE,
+-        .SimdPerm2 => ROW_SIMD_PERM2, .SimdBfDot => ROW_SIMD_BFDOT,
++        .SimdPerm2 => ROW_SIMD_PERM2, .SimdBfDot => ROW_SIMD_BFDOT, .SimdLoadAhead => ROW_SIMD_LOAD_AHEAD, .SimdLoadNta => ROW_SIMD_LOAD_NTA,
+         IntrinsicId.SimdUsdot => ROW_SIMD_USDOT, IntrinsicId.SimdCompress => ROW_SIMD_COMPRESS,
+         IntrinsicId.UnwindBegin => ROW_UNWIND_BEGIN, IntrinsicId.UnwindEnd => ROW_UNWIND_END,
+         IntrinsicId.CpuHas => ROW_CPU_HAS, IntrinsicId.InterruptTake => ROW_INTERRUPT_TAKE,
+@@ -809,7 +811,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
+         15 => match text {
+             "atomic_fetch_or" => Option.Some(IntrinsicId.AtomicFetchOr), "atomic_store_at" => Option.Some(IntrinsicId.AtomicStoreAt),
+             "rt_free_guarded" => Option.Some(IntrinsicId.RtFreeGuarded), "rt_slice_mut_at" => Option.Some(IntrinsicId.RtSliceMutAt),
+-            "simd_from_array" => Option.Some(IntrinsicId.SimdFromArray), "simd_load_slice" => Option.Some(IntrinsicId.SimdLoadSlice), "simd_reduce_add" => Option.Some(IntrinsicId.SimdReduceAdd),
++            "simd_from_array" => Option.Some(IntrinsicId.SimdFromArray), "simd_load_slice" => Option.Some(IntrinsicId.SimdLoadSlice), "simd_load_no_l3" => .Some(.SimdLoadNta), "simd_load_ahead" => .Some(.SimdLoadAhead), "simd_reduce_add" => Option.Some(IntrinsicId.SimdReduceAdd),
+             _ => Option.None
+         },
+         16 => match text {
+diff --git a/compiler/llvm/body/effects.blood b/compiler/llvm/body/effects.blood
+index f19454e..d918279 100644
+--- a/compiler/llvm/body/effects.blood
++++ b/compiler/llvm/body/effects.blood
+@@ -657,7 +657,7 @@ pub fn op_memory_class(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: Fn
+         BirOp.LaneBinary { op: inst, .. } => if bin_op_traps(inst) { FnMemory.Impure } else { FnMemory.None }
+         BirOp.LaneOp { kind, bounds: b, .. } => match kind {
+             LaneOpKind.Store | LaneOpKind.StoreSlice => FnMemory.Impure
+-            LaneOpKind.Load | LaneOpKind.LoadSlice => if bounds_trap_free(b, bounds) { FnMemory.Reads } else { FnMemory.Impure }
++            LaneOpKind.Load | .LoadAhead | .LoadNta | LaneOpKind.LoadSlice => if bounds_trap_free(b, bounds) { FnMemory.Reads } else { FnMemory.Impure }
+             LaneOpKind.Alignr => if bounds_trap_free(b, bounds) { FnMemory.None } else { FnMemory.Impure }
+             LaneOpKind.Movemask | LaneOpKind.Select | LaneOpKind.Swizzle | LaneOpKind.Fma
+             | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.ReduceAdd | LaneOpKind.PopCount
+diff --git a/compiler/llvm/runtime/needs.blood b/compiler/llvm/runtime/needs.blood
+index 770330a..d689ea0 100644
+--- a/compiler/llvm/runtime/needs.blood
++++ b/compiler/llvm/runtime/needs.blood
+@@ -477,7 +477,7 @@ priv fn scan_unit_rt_needs(f: BirFunction, steps: StepCount, policy: BoundsPolic
+                 | BirOp.BufFilled { .. } | BirOp.StrPush { .. } => lo = lo.union(RT_LO_ALLOC_MASK)
+                 BirOp.RtStrFromParts { .. } => lo = lo.with(RtLoBit.StrNl)
+                 BirOp.LaneOp { kind, bounds, .. } => if need_b && !(bounds is Bounds.Proved)
+-                    && (kind is LaneOpKind.Load || kind is LaneOpKind.LoadSlice || kind is LaneOpKind.Store || kind is LaneOpKind.StoreSlice || kind is LaneOpKind.Alignr) {
++                    && (kind is LaneOpKind.Load || kind is LaneOpKind.LoadAhead || kind is LaneOpKind.LoadNta || kind is LaneOpKind.LoadSlice || kind is LaneOpKind.Store || kind is LaneOpKind.StoreSlice || kind is LaneOpKind.Alignr) {
+                     lo = lo.union(RT_LO_BOUNDS_MASK)
+                 }
+                 BirOp.CryptoAesCtrXor { .. } => lo = lo.union(RT_LO_BOUNDS_MASK)
+diff --git a/compiler/llvm/simd/lane_arith.blood b/compiler/llvm/simd/lane_arith.blood
+index 6a0de8a..c73589c 100644
+--- a/compiler/llvm/simd/lane_arith.blood
++++ b/compiler/llvm/simd/lane_arith.blood
+@@ -19,7 +19,7 @@ pub fn store_lane_vec(mut out: str, fe: FnEmitter, reg: u32, vt: str, val: str,
+ /// Whether a `LaneOp` kind answers a lane vector rather than a mask or a scalar.
+ priv fn lane_vec_kind(kind: LaneOpKind) -> bool {
+     match kind {
+-        LaneOpKind.Load | LaneOpKind.LoadSlice | LaneOpKind.Select | LaneOpKind.Swizzle
++        LaneOpKind.Load | .LoadAhead | .LoadNta | LaneOpKind.LoadSlice | LaneOpKind.Select | LaneOpKind.Swizzle
+         | LaneOpKind.Alignr | LaneOpKind.Fma | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.PopCount
+         | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8 | LaneOpKind.WidenI8 | .Perm2 | .BfDot | LaneOpKind.UsDot | LaneOpKind.Compress => true
+         _ => false
+diff --git a/compiler/llvm/simd/lane_ops.blood b/compiler/llvm/simd/lane_ops.blood
+index 6f42c4c..7c0ff9f 100644
+--- a/compiler/llvm/simd/lane_ops.blood
++++ b/compiler/llvm/simd/lane_ops.blood
+@@ -17,7 +17,7 @@ priv struct LaneOpCtx {
+ priv fn lane_align(align: u64) -> u64 { if align > 0 { align } else { 1 } }
+ 
+ priv fn emit_lane_load(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, kind: LaneOpKind, dst: Option<u32>, args: Vec<u32>) fails { BodyGap } {
+-    let is_raw = kind is LaneOpKind.Load
++    let is_raw = kind is LaneOpKind.Load | LaneOpKind.LoadAhead | LaneOpKind.LoadNta
+     let (pfx, span_n, al_s, msg) = if is_raw { ("lld", ctx.w * ctx.eb, "1", "lane load missing dst") } else { ("lls", ctx.w, "${ctx.eb}", "lane load_slice missing dst") }
+     let Option.Some(d) = dst else { fail BodyGap { reason: msg } }
+     let n = fresh_tmp(mut fe)
+@@ -33,6 +33,14 @@ priv fn emit_lane_load(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, kind: La
+         emit_unsigned_gep(mut out, fe, ir_id("%${pfx}_p_", n), ir_id("%${pfx}_pi_", n), ctx.t, ir_id("%${pfx}_p0_", n), at)
+     }
+     emit_ir3(mut out, fe, "  %~0_v_~n = load ~1, ptr %~0_p_~n, align ~2\n", n, pfx, ctx.vt, al_s)
++    // The load proves at < len. Test remaining bytes before forming the
++    // pointer, even when the ordinary bounds check was proved away.
++    if kind is .LoadAhead | .LoadNta {
++        fe.traps.sites.push(c_decl("llvm.prefetch.p0", "declare void @llvm.prefetch.p0(ptr, i32, i32, i32)"))
++        let locality = if kind is .LoadNta { "0" } else { "2" }
++        emit_ir2(mut out, fe, "  %lla_len_~n = extractvalue { ptr, i64 } ~0, 1\n  %lla_left_~n = sub i64 %lla_len_~n, ~1\n", n, sreg, at)
++        emit_ir2(mut out, fe, "  %lla_ok_~n = icmp ugt i64 %lla_left_~n, 8192\n  %lla_step_~n = select i1 %lla_ok_~n, i64 8192, i64 0\n  %lla_~n = getelementptr i8, ptr %~0_p_~n, i64 %lla_step_~n\n  call void @llvm.prefetch.p0(ptr %lla_~n, i32 0, i32 ~1, i32 1)\n", n, pfx, locality)
++    }
+     if is_raw && ctx.parts.bool_lane {
+         let bt = lane_ty_text("<", ">", "i1", ctx.parts.width)
+         emit_ir1(mut out, fe, "  %lld_b_~n = icmp ne ~0 %lld_v_~n, zeroinitializer\n", n, ctx.vt)
+@@ -743,7 +751,7 @@ pub fn emit_lane_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
+         eb: if parts.bool_lane { 1 } else { bit_width(parts.scalar) / 8 },
+     }
+     match kind {
+-        LaneOpKind.Load | LaneOpKind.LoadSlice => emit_lane_load(mut out, mut fe, ctx, kind, dst, args)?
++        LaneOpKind.Load | .LoadAhead | .LoadNta | LaneOpKind.LoadSlice => emit_lane_load(mut out, mut fe, ctx, kind, dst, args)?
+         LaneOpKind.Store | LaneOpKind.StoreSlice => emit_lane_store(mut out, mut fe, ctx, mut memo, kind, place, args)?
+         LaneOpKind.Movemask => {
+             let Option.Some(d) = dst else { fail BodyGap { reason: "lane movemask missing dst" } }
+diff --git a/compiler/llvm/unit/export.blood b/compiler/llvm/unit/export.blood
+index f6fdb06..749b65a 100644
+--- a/compiler/llvm/unit/export.blood
++++ b/compiler/llvm/unit/export.blood
+@@ -346,7 +346,7 @@ priv fn export_op_is_trap_free(op: BirOp) -> bool {
+             }
+             if !place_ok { return false }
+             match kind {
+-                LaneOpKind.Load | LaneOpKind.LoadSlice | LaneOpKind.Store
++                LaneOpKind.Load | .LoadAhead | .LoadNta | LaneOpKind.LoadSlice | LaneOpKind.Store
+                 | LaneOpKind.StoreSlice | LaneOpKind.Alignr => bounds_trap_free(bounds, BoundsPolicy.Checked)
+                 LaneOpKind.Movemask | LaneOpKind.Select | LaneOpKind.Swizzle | LaneOpKind.Fma
+                 | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.ReduceAdd | LaneOpKind.PopCount
+diff --git a/compiler/own/plan/s2_prune/xfer.blood b/compiler/own/plan/s2_prune/xfer.blood
+index e12636f..bc732d5 100644
+--- a/compiler/own/plan/s2_prune/xfer.blood
++++ b/compiler/own/plan/s2_prune/xfer.blood
+@@ -433,7 +433,7 @@ priv fn intrinsic_xfer(id: blood.intrinsics.IntrinsicId) -> IntrinsicXfer {
+         | .BorrowingSub | .LoadU32Le | .LoadU64Le | .StoreU16Le | .StoreU32Le | .StoreU64Le | .MonotonicNs | .NowNs | .WallNs | .HeapAllocs | .HeapBytes
+         | .BufferCopies | .Steps | .TestCheck | .VolatileZeroBytes | .VolatileZeroSlice => IntrinsicXfer.Clear
+         // SIMD lane, memory, and arithmetic ops produce raw vectors or scalars (unlike SimdFromArray/SimdToArray copies).
+-        .SimdLane | .SimdSplat | .SimdLoad | .SimdLoadSlice | .SimdStore | .SimdStoreSlice | .SimdMovemask | .SimdSelect | .SimdSwizzle | .SimdAlignr
++        .SimdLane | .SimdSplat | .SimdLoad | .SimdLoadAhead | .SimdLoadNta | .SimdLoadSlice | .SimdStore | .SimdStoreSlice | .SimdMovemask | .SimdSelect | .SimdSwizzle | .SimdAlignr
+         | .SimdFma | .SimdSatAdd | .SimdSatSub | .SimdReduceAdd | .SimdPopcount | .SimdUdot | .SimdSdot | .SimdMadd | .SimdWidenU8 | .SimdWidenI8
+         | .SimdPerm2 | .SimdBfDot | .SimdUsdot | .SimdCompress => IntrinsicXfer.Clear
+         // Atomics and park/wake return raw addresses, scalars, or unit; none propagate tracked loans.
+diff --git a/compiler/prove/bir/cfg.blood b/compiler/prove/bir/cfg.blood
+index 8693d3e..2f2d86e 100644
+--- a/compiler/prove/bir/cfg.blood
++++ b/compiler/prove/bir/cfg.blood
+@@ -229,7 +229,7 @@ priv fn note_inst_flags(inst: compiler.BirInst, mut flags: FnFlags) {
+         | compiler.BirOp.BufCopyBytes { bounds, .. } | compiler.BirOp.BufGrowU8 { bounds, .. }
+         | compiler.BirOp.CryptoSha256Blocks { bounds, .. } | compiler.BirOp.CryptoAesCtrXor { bounds, .. } | compiler.BirOp.CryptoGhashBlocks { bounds, .. } | compiler.BirOp.CryptoSha512Blocks { bounds, .. } | compiler.BirOp.CryptoSha1Blocks { bounds, .. } => note_bounds_flags(bounds, mut flags)
+         compiler.BirOp.LaneOp { bounds, kind, .. } => {
+-            if kind is compiler.LaneOpKind.Load || kind is compiler.LaneOpKind.LoadSlice || kind is compiler.LaneOpKind.Store || kind is compiler.LaneOpKind.StoreSlice || kind is compiler.LaneOpKind.Alignr {
++            if kind is compiler.LaneOpKind.Load || kind is compiler.LaneOpKind.LoadAhead || kind is compiler.LaneOpKind.LoadNta || kind is compiler.LaneOpKind.LoadSlice || kind is compiler.LaneOpKind.Store || kind is compiler.LaneOpKind.StoreSlice || kind is compiler.LaneOpKind.Alignr {
+                 note_bounds_flags(bounds, mut flags)
+             } else if bounds is compiler.Bounds.IndexMax {
+                 note_bounds_flags(bounds, mut flags)
+diff --git a/compiler/prove/bir/op_types.blood b/compiler/prove/bir/op_types.blood
+index 015d157..68afab4 100644
+--- a/compiler/prove/bir/op_types.blood
++++ b/compiler/prove/bir/op_types.blood
+@@ -327,7 +327,7 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
+             let is_bvec = is_bool_storage(types, ty)
+             req_rule(is_vec || is_bvec, compiler.VerifyRule.BinaryFamily)?
+             match kind {
+-                compiler.LaneOpKind.Load | compiler.LaneOpKind.LoadSlice => {
++                compiler.LaneOpKind.Load | compiler.LaneOpKind.LoadAhead | compiler.LaneOpKind.LoadNta | compiler.LaneOpKind.LoadSlice => {
+                     req_rule(dst is Option.Some { value: d } && regs[d.to_u64()] == ty && args.len() == 2 && place is Option.None, compiler.VerifyRule.LoadType)?
+                     let compiler.BirTypeNode.Slice { elem } = m.types[type_idx_rule(m, regs[args[0].to_u64()], compiler.VerifyRule.LoadType)?] else { fail compiler.InvalidBir { rule: compiler.VerifyRule.LoadType } }
+                     let en = m.types[type_idx_rule(m, elem, compiler.VerifyRule.LoadType)?]
+diff --git a/compiler/prove/domain/check.blood b/compiler/prove/domain/check.blood
+index 6b5a5ec..8179697 100644
+--- a/compiler/prove/domain/check.blood
++++ b/compiler/prove/domain/check.blood
+@@ -71,9 +71,9 @@ priv fn vb_check_op(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, m
+                 }
+             } else { (0, 0) }
+             let nb = match kind {
+-                compiler.LaneOpKind.Load | compiler.LaneOpKind.LoadSlice | compiler.LaneOpKind.Store | compiler.LaneOpKind.StoreSlice => if vb_want(mode, bounds) {
++                compiler.LaneOpKind.Load | compiler.LaneOpKind.LoadAhead | compiler.LaneOpKind.LoadNta | compiler.LaneOpKind.LoadSlice | compiler.LaneOpKind.Store | compiler.LaneOpKind.StoreSlice => if vb_want(mode, bounds) {
+                     let is_slice = kind is compiler.LaneOpKind.LoadSlice || kind is compiler.LaneOpKind.StoreSlice
+-                    let is_load = kind is compiler.LaneOpKind.Load || kind is compiler.LaneOpKind.LoadSlice
++                    let is_load = kind is compiler.LaneOpKind.Load || kind is compiler.LaneOpKind.LoadAhead || kind is compiler.LaneOpKind.LoadNta || kind is compiler.LaneOpKind.LoadSlice
+                     let ok = if args.len() == 2 && width > 0 && (is_slice || elem_bytes > 0) {
+                         let span = if is_slice { width } else { width * elem_bytes }
+                         let len_o: Option<Aff> = if is_load { vb_reg_len(types, f, mut pool, mut env, args[0]) }

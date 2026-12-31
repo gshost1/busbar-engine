@@ -1,0 +1,155 @@
+namespace ds.draft;
+
+// What the relay knows of a drafter: small models that guess the next tokens from states of the main
+// model. A drafter is a kind of Engine, and every function here hands the call on. DSpark (spark.blood)
+// reads the last layers' inputs, DSpine2 (dspine.blood) the main model's keys too. Both guess one line of tokens.
+//
+// Guesses are a tree in one list: a node names the node before it, parents come before their children,
+// and ROOT is the token drafted from. A chain is a tree whose nodes each follow the one before.
+//
+// THREADS. As in spark.blood: every lane calls propose_while with the same arguments and gets the same
+// nodes. turn_to, rewind and observe are for one thread, while no lane is inside of it.
+
+/// The parent of a first guess: the token drafted from.
+pub const ROOT: u64 = 0xffffffffffffffff
+
+/// What a drafter reads and what it can answer.
+pub struct Spec {
+    taps: Vec<u64>      // main model layers whose input observe takes, in order
+    width: u64          // bytes of that for one token
+    depth: u64          // the longest line of guesses
+    branch: u64         // the most children of a node; 1: a chain
+    views: bool         // reads a TargetView
+}
+
+@derive(Copy)
+pub struct Node {
+    token: u64
+    parent: u64         // index of the node before it, or ROOT
+    depth: u64          // 1 for a first guess, which is for the position after the drafted token's
+    conf: f32           // that it is right if its parent is, 0 to 1
+}
+
+/// Which of the main model's own states a drafter whose Spec.views is set reads, for the positions before `until`.
+/// Names the layers only: the snapshots are the states that observe takes (ds.layer.View), as the layers may run
+/// on another machine. For other drafters callers pass TargetView.none().
+pub struct TargetView {
+    until: u64          // 0: nothing is there
+    global: Vec<u64>    // layers with keys of all positions: 20
+    window: Vec<u64>    // layers with keys of the sliding window: 37 to 39
+    index: Vec<u64>     // layers with a sparse index: 32 and 36
+    aux: Vec<u64>       // layers whose input it reads, as the plain mean of the streams: 21 and 37 to 39
+    hidden: bool        // and what the output matrix gets behind the last layer
+}
+
+pub fn TargetView.none() -> TargetView { TargetView { until: 0, global: [], window: [], index: [], aux: [], hidden: false } }
+
+/// The kinds of drafter.
+pub enum Engine { Spark, DSpine2 }
+
+pub struct Draft {
+    spec: Spec
+    held: u64           // bytes of weights in memory
+    engine: Engine
+    priv spark: Vec<ds.spark.Draft>     // one if engine says so: a match on a variant that held it would move it out
+    priv dspine: Vec<ds.dspine.Draft>
+}
+
+/// DSpark. As ds.spark.Draft.with_chats, with the tree of pinned lanes.
+pub fn Draft.with_chats(path: str, m: ds.Model, lanes: u64, max_pos: u64, back: u64, chats: u64, options: ds.spark.Options, move tree: experts.Tree) -> Draft
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel, std.sys.IoError } {
+    let d = ds.spark.Draft.with_chats(path, m, lanes, max_pos, back, chats, options)?
+    d.tree = move tree
+    let spec = Spec { taps: d.taps.clone(), width: d.width(), depth: d.hp.block, branch: 1, views: false }
+    Draft { spec, held: d.held, engine: .Spark, spark: [move d], dspine: [] }
+}
+
+/// DSpine2. As ds.dspine.Draft.with_chats, with the tree of pinned lanes.
+pub fn Draft.dspine2(path: str, m: ds.Model, lanes: u64, max_pos: u64, back: u64, chats: u64, move tree: experts.Tree) -> Draft
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel, std.sys.IoError } {
+    let d = ds.dspine.Draft.with_chats(path, m, lanes, max_pos, back, chats)?
+    d.tree = move tree
+    let spec = Spec { taps: d.taps.clone(), width: d.width(), depth: d.hp.block, branch: 1, views: true }
+    Draft { spec, held: d.held, engine: .DSpine2, spark: [], dspine: [move d] }
+}
+
+pub fn Draft.phase_report(d: Draft, m: ds.Model) -> str {
+    match d.engine {
+        .Spark => "",
+        .DSpine2 => d.dspine[0].phase_report(m),
+    }
+}
+
+/// What propose is to be given once all states before position `until` are observed.
+pub fn Draft.view(d: Draft, until: u64) -> TargetView {
+    match d.engine {
+        .Spark => TargetView.none(),
+        .DSpine2 => {
+            let x = ds.layer.VIEW_INDEX
+            TargetView { until, global: [d.dspine[0].global], window: d.dspine[0].keys_of.clone(), index: [x[1], x[0]], aux: d.spec.taps.clone(), hidden: true }
+        },
+    }
+}
+
+pub fn Draft.open(path: str, m: ds.Model, lanes: u64, max_pos: u64, back: u64, options: ds.spark.Options) -> Draft
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel, std.sys.IoError } {
+    Draft.with_chats(path, m, lanes, max_pos, back, 1, options, experts.Tree.none())?
+}
+
+/// What follows is about this chat.
+pub fn Draft.turn_to(d: Draft, chat: u64) { match d.engine { .Spark => { d.spark[0].turn_to(chat) }, .DSpine2 => { d.dspine[0].turn_to(chat) } } }
+
+/// States of positions from pos on are forgotten.
+pub fn Draft.rewind(d: Draft, pos: u64) { match d.engine { .Spark => { d.spark[0].rewind(pos) }, .DSpine2 => { d.dspine[0].rewind(pos) } } }
+
+/// States of nt tokens from pos on, Spec.width bytes each.
+pub fn Draft.observe(d: Draft, pos: u64, nt: u64, state: [u8]) { match d.engine { .Spark => { d.spark[0].observe(pos, nt, state) }, .DSpine2 => { d.dspine[0].observe(pos, nt, state) } } }
+
+/// How many positions back a draft looks at states.
+pub fn Draft.reach(d: Draft) -> u64 { match d.engine { .Spark => d.spark[0].hp.window, .DSpine2 => d.dspine[0].hp.window } }
+
+/// See ds.dspine.Draft.give_rows; other drafters read no rows.
+pub fn Draft.give_rows(d: Draft, chat: u64, lo: u64, comp: [std.sync.Atomic<u16>], wide: u64, upto: u64) {
+    match d.engine { .Spark => { }, .DSpine2 => { d.dspine[0].give_rows(chat, lo, comp, wide, upto) } }
+}
+
+/// At most n guesses of what follows token at pos. For all lanes at once.
+pub fn Draft.propose(d: Draft, m: ds.Model, view: TargetView, lane: u64, token: u64, pos: u64, n: u64, mut out: Vec<Node>) {
+    let calm = std.sync.Atomic.new<u64>(0)
+    let _ = d.propose_while(m, view, lane, token, pos, n, calm, 0, mut out)
+}
+
+/// The same while news is old. False: given up, and out is empty.
+pub fn Draft.propose_while(d: Draft, m: ds.Model, view: TargetView, lane: u64, token: u64, pos: u64, n: u64, news: std.sync.Atomic<u64>, old: u64,
+                           mut out: Vec<Node>) -> bool {
+    assert !d.spec.views || view.until >= pos
+    out.clear()
+    match d.engine {
+        .Spark => {
+            let tokens: Vec<u64> = []
+            let conf: Vec<f32> = []
+            if !d.spark[0].propose_while(m, lane, token, pos, n, news, old, mut tokens, mut conf) { return false }
+            chain(tokens, conf, mut out)
+        },
+        .DSpine2 => {
+            let tokens: Vec<u64> = []
+            let conf: Vec<f32> = []
+            if !d.dspine[0].propose_while(m, lane, token, pos, n, news, old, mut tokens, mut conf) { return false }
+            chain(tokens, conf, mut out)
+        },
+    }
+    true
+}
+
+/// Guesses that each follow the one before.
+priv fn chain(tokens: [u64], conf: [f32], mut out: Vec<Node>) {
+    for i in 0..tokens.len() { out.push(Node { token: tokens[i], parent: if i == 0 { ROOT } else { i - 1 }, depth: i + 1, conf: conf[i] }) }
+}
+
+/// What all drafts read so far.
+pub fn Draft.tally(d: Draft, m: ds.Model) -> ds.spark.Tally { match d.engine { .Spark => d.spark[0].tally(m), .DSpine2 => d.dspine[0].tally(m) } }
+
+/// A copy of the observed states of the chat turned to, and back again (serve.blood). For the thread that observes.
+pub fn Draft.save(d: Draft, mut h: ds.spark.Held) { match d.engine { .Spark => { d.spark[0].save(mut h) }, .DSpine2 => { d.dspine[0].save(mut h) } } }
+
+pub fn Draft.restore(d: Draft, h: ds.spark.Held) { match d.engine { .Spark => { d.spark[0].restore(h) }, .DSpine2 => { d.dspine[0].restore(h) } } }

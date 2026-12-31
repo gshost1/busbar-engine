@@ -1,0 +1,448 @@
+namespace ds.quick;
+
+// The output head without reading the whole output matrix. A row w of it is a*o - r, where o has entries
+// -3, -1, 1, 3. Of the two bits of an entry the upper one, its sign, is read for every row: a sixteenth of
+// the BF16 bytes, and table lookups instead of products. Of the strips with a row whose estimate plus margin
+// reaches the best exact logit found so far the lower bits are read too, and of the rows that still reach it
+// the BF16 weights. How many that are follows from the state: a few where one token stands out, all rows in
+// the worst case.
+//
+// a makes r orthogonal to w. r*x is the error of the estimate. The part of a state x along w adds nothing
+// to it, however large, and the rest of x has nothing to do with the rounding: the error is spread around 0
+// with deviation |r||x|/sqrt(n), and SIGMAS of these are the margin. That is not a proof: a proof would need
+// |r||x|, which keeps every row. BLOOD_HEAD=check compares each token with the full head.
+
+/// What finds the token: BF16 rows only, the scan first, or both to compare them.
+pub const FULL: u64 = 0
+pub const SHORT: u64 = 1
+pub const CHECK: u64 = 2
+
+priv const SIGMAS: f64 = 5.0
+/// As ds.moe.PAD: puts every vector on a cache line of its own.
+priv const PAD: u64 = 48
+/// Rows of a strip of signs.
+pub const ROWS: u64 = 64
+/// Strips a lane takes at a time.
+pub const CLAIM: u64 = 4
+
+/// BLOOD_HEAD: full (or unset), short or check.
+pub fn mode() -> u64 needs { std.sys.Fs } fails { ds.BadModel } { parse(setting("BLOOD_HEAD="))? }
+
+/// What stands behind name, which ends in =, in the environment; else nothing.
+pub fn setting(name: [u8]) -> str needs { std.sys.Fs } {
+    // From the file, as everything that loads a model may read files and nothing else.
+    let all: [u8] = std.sys.Fs.read("/proc/self/environ") ?? []
+    let v = ""
+    let from: u64 = 0
+    for i in 0..all.len() {
+        if all[i] != 0 { continue }
+        if i >= from + name.len() && all[from..(from + name.len())] == name { v = std.text.from_utf8_lossy(all[(from + name.len())..i]) }
+        from = i + 1
+    }
+    v
+}
+
+pub fn parse(v: str) -> u64 fails { ds.BadModel } {
+    if v == "" || v == "full" { return FULL }
+    if v == "short" { return SHORT }
+    if v == "check" { return CHECK }
+    fail ds.BadModel { what: "expected head full, short or check, got $v" }
+}
+
+// A strip of either bit: for every 24 columns three vectors with a byte per row, columns 0-5, 6-11 and 12-17
+// in the low six bits and columns 18-23 in the high two of all three; then three floats for each of the 64
+// rows, in the order of place: a and |r|, and for the lower bits first twice their a over that of the sign.
+priv fn parts(n: u64) -> u64 { (n + 23)/24 }
+priv fn strip(n: u64) -> u64 { 192*parts(n) + 768 }
+pub fn strips(rows: u64) -> u64 { (rows + ROWS - 1)/ROWS }
+
+/// Row of a strip that estimate i belongs to.
+pub fn place(i: u64) -> u64 { 4*(i%16) + i/16 }
+
+/// Bytes of both copies; none if the matrix is not BF16.
+pub fn size(t: ds.Tensor) -> u64 {
+    if t.kind != ds.BF16 || t.cols == 0 || t.cols > 6144 { return 0 }
+    PAD + 2*strips(t.rows)*strip(t.cols)
+}
+
+/// Both copies, the signs first.
+pub fn build(d: [u8], t: ds.Tensor) -> Vec<u8> needs { std.tasks.Tasks } {
+    if size(t) == 0 { return [] }
+    let n = t.cols
+    let all = strips(t.rows)
+    let out = Vec.filled<u8>(size(t), 0)
+    std.tasks.par_for_chunks_mut(mut out[PAD..], strip(n), |s: u64, mut part: [u8]| -> () {
+        for i in 0..ROWS {
+            let r = ROWS*(s%all) + place(i)
+            if r < t.rows { row(d[(t.at + 2*r*n)..(t.at + 2*(r + 1)*n)], i, s >= all, mut part) }
+        }
+    })
+    out
+}
+
+/// a and |r| of a row from |w|^2, w*o and |o|^2.
+priv fn fit(square: f64, wo: f64, oo: f64) -> (f64, f64) {
+    // Not the nearest a*o (that is wo/oo): with this one a state along w gets the logit it has. The nearest
+    // one is short of it, most of all for the winner, whose row the state points to.
+    let a = if wo > 0.0 { square/wo } else { 0.0 }
+    let rest = a*a*oo - square
+    (a, std.f64.sqrt(if rest > 0.0 { rest } else { 0.0 }))
+}
+
+priv fn row(w: [u8], i: u64, lower: bool, mut part: [u8]) {
+    let n = w.len()/2
+    let square: f64 = 0.0
+    let sum: f64 = 0.0
+    for c in 0..n { let v = ds.num.wbf(w, 2*c).to_f64(); square += v*v; sum += std.f64.abs(v) }
+    // The best border between the two sizes for normally distributed weights.
+    let step = 0.9957*std.f64.sqrt(square/n.to_f64())
+    let wo: f64 = 0.0
+    let oo: f64 = 0.0
+    for p in 0..parts(n) {
+        let bits: u32 = 0
+        for c in (24*p)..std.num.min(n, 24*p + 24) {
+            let v = ds.num.wbf(w, 2*c).to_f64()
+            let far = std.f64.abs(v) >= step
+            let up = v >= 0.0
+            wo += if far { 3.0*std.f64.abs(v) } else { std.f64.abs(v) }
+            oo += if far { 9.0f64 } else { 1.0 }
+            // o is 2*(2*upper + lower) - 3.
+            if (if lower { far == up } else { up }) { bits = bits | (1u32 << (c - 24*p).to_u32()) }
+        }
+        for k in 0..3 { part[192*p + 64*k + place(i)] = (((bits >> (6*k).to_u32()) & 63) | (((bits >> (18 + 2*k).to_u32()) & 3) << 6)).to_u8() }
+    }
+    let (a, rest) = fit(square, sum, n.to_f64())
+    let ratio = 0.0
+    if lower {
+        let (both, left) = fit(square, wo, oo)
+        ratio = if a > 0.0 { 2.0*both/a } else { 0.0 }
+        a = both
+        rest = left
+    }
+    let tail = 192*parts(n) + 4*i
+    std.bytes.store_u32_le_slice(mut part, tail, a.to_f32().to_bits())
+    std.bytes.store_u32_le_slice(mut part, tail + 256, rest.to_f32().to_bits())
+    std.bytes.store_u32_le_slice(mut part, tail + 512, ratio.to_f32().to_bits())
+}
+
+/// A state as the scans want it.
+pub struct State {
+    table: Vec<u8>  // per 6 columns: for every choice of signs their sum over unit, from 0 up to 63
+    unit: f32
+    base: f32       // what the zeros of the tables stand for
+    slack: f32      // times a: what the rounding in the tables may cost
+    margin: f32     // times |r|: what the rounding of the weights may cost
+}
+
+pub fn State.of(x: [u16]) -> State {
+    let n = x.len()
+    let v = Vec.filled<f32>(24*parts(n), 0.0)
+    let square: f32 = 0.0
+    for i in 0..n { let f = ds.num.unbf(x[i]); v[i] = f; square += f*f }
+    let groups = 4*parts(n)
+    let widest: f32 = 0.0
+    let base: f32 = 0.0
+    for g in 0..groups {
+        let span: f32 = 0.0
+        for c in (6*g)..(6*g + 6) { span += std.f32.abs(v[c]) }
+        widest = std.f32.max(widest, span)
+        base -= span
+    }
+    let unit = if widest > 0.0 { 2.0*widest/63.0 } else { 1.0f32 }
+    let table = Vec.filled<u8>(PAD + 64*groups, 0)
+    tables(v, 1.0/unit, mut table[PAD..])
+    // Rounding to a multiple of unit is off by unit/sqrt(12) on average.
+    let slack = SIGMAS*unit.to_f64()*std.f64.sqrt(groups.to_f64()/12.0)
+    State { table, unit, base, slack: slack.to_f32(), margin: (SIGMAS*std.f64.sqrt(square.to_f64()/n.to_f64())).to_f32() }
+}
+
+/// Table of every group: for each choice of the six signs the sum of what x has more there than at the least.
+@overflow(wrap)
+priv fn tables(v: [f32], inv: f32, mut out: [u8]) {
+    // Bit b of the lane's number.
+    let on = [[0.0f32; 16]; 4]
+    for b in 0..4 { for i in 0..16 { on[b][i] = ((i >> b.to_u32()) & 1).to_f32() } }
+    let b0 = std.simd.f32x16.from_array(on[0])
+    let b1 = std.simd.f32x16.from_array(on[1])
+    let b2 = std.simd.f32x16.from_array(on[2])
+    let b3 = std.simd.f32x16.from_array(on[3])
+    let two = 2.0*inv
+    for g in 0..(out.len()/64) {
+        let least: f32 = 0.0
+        for c in (6*g)..(6*g + 6) { if v[c] < 0.0 { least -= two*v[c] } }
+        // The first two columns choose the byte of a lane, the other four the lane.
+        let a = std.simd.f32x16.fma(b0, std.simd.f32x16.splat(two*v[6*g + 2]), std.simd.f32x16.splat(0.0))
+        a = std.simd.f32x16.fma(b1, std.simd.f32x16.splat(two*v[6*g + 3]), a)
+        a = std.simd.f32x16.fma(b2, std.simd.f32x16.splat(two*v[6*g + 4]), a)
+        a = std.simd.f32x16.fma(b3, std.simd.f32x16.splat(two*v[6*g + 5]), a)
+        let x = two*v[6*g]
+        let y = two*v[6*g + 1]
+        let q = whole(a, least) | (whole(a, least + x) << std.simd.i32x16.splat(8))
+              | (whole(a, least + y) << std.simd.i32x16.splat(16)) | (whole(a, least + x + y) << std.simd.i32x16.splat(24))
+        q.store(mut out, 64*g)
+    }
+}
+
+/// a + b, rounded, for sums from 0 to 63.
+@inline(always)
+priv fn whole(a: simd<f32, 16>, b: f32) -> simd<i32, 16> {
+    // Adding 1.5*2^23 leaves the rounded number in the low bits.
+    let v = std.simd.f32x16.to_array((a + std.simd.f32x16.splat(b)) + std.simd.f32x16.splat(12582912.0))
+    std.simd.i32x16.from_array([
+        v[0].to_bits().to_i32(), v[1].to_bits().to_i32(), v[2].to_bits().to_i32(), v[3].to_bits().to_i32(),
+        v[4].to_bits().to_i32(), v[5].to_bits().to_i32(), v[6].to_bits().to_i32(), v[7].to_bits().to_i32(),
+        v[8].to_bits().to_i32(), v[9].to_bits().to_i32(), v[10].to_bits().to_i32(), v[11].to_bits().to_i32(),
+        v[12].to_bits().to_i32(), v[13].to_bits().to_i32(), v[14].to_bits().to_i32(), v[15].to_bits().to_i32()]) & std.simd.i32x16.splat(63)
+}
+
+@inline(always)
+priv fn ints(x: simd<u8, 64>) -> simd<i32, 16> {
+    let b = [0u8; 64]
+    x.store(mut b, 0)
+    std.simd.i32x16.load(b, 0)
+}
+
+@inline(always)
+priv fn shifted(x: simd<i32, 16>, by: i32) -> simd<u8, 64> {
+    let b = [0u8; 64]
+    (x >> std.simd.i32x16.splat(by)).store(mut b, 0)
+    std.simd.u8x64.load(b, 0)
+}
+
+@inline(always)
+priv fn floats(x: simd<i32, 16>) -> simd<f32, 16> {
+    let v = x.to_array()
+    std.simd.f32x16.from_array([
+        v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), v[3].to_f32(), v[4].to_f32(), v[5].to_f32(), v[6].to_f32(), v[7].to_f32(),
+        v[8].to_f32(), v[9].to_f32(), v[10].to_f32(), v[11].to_f32(), v[12].to_f32(), v[13].to_f32(), v[14].to_f32(), v[15].to_f32()])
+}
+
+/// Signs of strip s times a state: the estimate of row place(i) of the strip and the most its logit may be.
+/// Returns the largest of each. With lower, for a strip that has these: better ones from its lower bits.
+@target_feature(x86: "avx512_vbmi")
+@overflow(wrap)
+pub fn scan(quick: [u8], n: u64, s: u64, lower: bool, x: State, mut est: [f32], mut top: [f32]) -> (f32, f32) {
+    let np = parts(n)
+    let size = strip(n)
+    assert est.len() == ROWS && top.len() == ROWS && x.table.len() == PAD + 256*np && quick.len() >= PAD + (s + 1)*size
+    let w = quick[(PAD + s*size)..(PAD + (s + 1)*size)]
+    let codes = w[0..(192*np)]
+    let table = x.table[PAD..(PAD + 256*np)]
+    let pairs = std.simd.i32x16.splat(0x00ff00ff)
+    // Rows 4*i and 4*i + 2 in the halves of lane i, and rows 4*i + 1 and 4*i + 3. 65535 is enough for 1040 groups.
+    assert 4*np <= 1040
+    let even = std.simd.i32x16.splat(0)
+    let odd = even
+    for p in 0..np {
+        let a = std.simd.u8x64.load_ahead(codes, 192*p)
+        let b = std.simd.u8x64.load_ahead(codes, 192*p + 64)
+        let c = std.simd.u8x64.load_ahead(codes, 192*p + 128)
+        let d = (shifted(ints(a), 6) & std.simd.u8x64.splat(3)) | (shifted(ints(b), 4) & std.simd.u8x64.splat(12))
+              | (shifted(ints(c), 2) & std.simd.u8x64.splat(48))
+        let t0 = std.simd.u8x64.load(table, 256*p)
+        let t1 = std.simd.u8x64.load(table, 256*p + 64)
+        let t2 = std.simd.u8x64.load(table, 256*p + 128)
+        let t3 = std.simd.u8x64.load(table, 256*p + 192)
+        // The same table twice: the lookup takes seven bits and the seventh is not for it.
+        let sum = ints((std.simd.u8x64.perm2(t0, a, t0) + std.simd.u8x64.perm2(t1, b, t1))
+                     + (std.simd.u8x64.perm2(t2, c, t2) + std.simd.u8x64.perm2(t3, d, t3)))
+        even = even + (sum & pairs)
+        odd = odd + ((sum >> std.simd.i32x16.splat(8)) & pairs)
+    }
+    let low = std.simd.i32x16.splat(0xffff)
+    let half = std.simd.i32x16.splat(16)
+    let high = [[std.f32.from_bits(0xff800000); 16]; 2]
+    finish(even & low, x, w, 192*np, 0, lower, mut est, mut top, mut high)
+    finish(odd & low, x, w, 192*np, 16, lower, mut est, mut top, mut high)
+    finish((even >> half) & low, x, w, 192*np, 32, lower, mut est, mut top, mut high)
+    finish((odd >> half) & low, x, w, 192*np, 48, lower, mut est, mut top, mut high)
+    let e = high[0][0]
+    let t = high[1][0]
+    for i in 1..16 { if !(high[0][i] < e) { e = high[0][i] }; if !(high[1][i] < t) { t = high[1][i] } }
+    (e, t)
+}
+
+@inline(always)
+priv fn finish(sum: simd<i32, 16>, x: State, w: [u8], tail: u64, at: u64, lower: bool, mut est: [f32], mut top: [f32], mut high: [[f32; 16]; 2]) {
+    let a = std.simd.f32x16.load(w, tail + 4*at)
+    let e = std.simd.f32x16.fma(floats(sum), std.simd.f32x16.splat(x.unit), std.simd.f32x16.splat(x.base))*a
+    let slack = x.slack
+    if lower {
+        // o*x is twice the sum with the signs plus that with the lower bits.
+        let was = [0.0f32; 16]
+        for i in 0..16 { was[i] = est[at + i] }
+        e = std.simd.f32x16.fma(std.simd.f32x16.from_array(was), std.simd.f32x16.load(w, tail + 512 + 4*at), e)
+        slack = 2.2361*slack
+    }
+    let m = std.simd.f32x16.fma(std.simd.f32x16.load(w, tail + 256 + 4*at), std.simd.f32x16.splat(x.margin), a*std.simd.f32x16.splat(slack))
+    let u = std.simd.f32x16.to_array(e)
+    let v = std.simd.f32x16.to_array(e + m)
+    for i in 0..16 { est[at + i] = u[i]; top[at + i] = v[i] }
+    // Not below, so that a state with NaN keeps it.
+    for i in 0..16 { high[0][i] = if u[i] < high[0][i] { high[0][i] } else { u[i] } }
+    for i in 0..16 { high[1][i] = if v[i] < high[1][i] { high[1][i] } else { v[i] } }
+}
+
+// A lane may claim every strip. Reserve both per-row arrays, two peaks per
+// strip/token, strip IDs, state tables, and the head input and selection vectors.
+pub fn lane_bytes(t: ds.Tensor, nt: u64) -> u64 {
+    if size(t) == 0 { return 0 }
+    let count = strips(t.rows)
+    let scans = count*(8 + nt*(8*ROWS + 8))
+    let inputs = 8*t.cols + 96*parts(t.cols) + nt*(2*t.cols + PAD + 256*parts(t.cols))
+    scans + inputs + nt*(std.mem.size_of<State>() + 40)
+}
+
+// ---- the products of the Markov head, made ahead ----
+//
+// What the drafter adds to the logit of row v after token u is M[u, v] = w2[v]*w1[u], a product of two
+// short rows. The length of the rows bounds it, but so loosely that most rows of w2 are read anyway. Here
+// all of M is computed once, and kept rounded UP:
+//   strip   the largest M[u, v] of every strip of ROWS rows, as a half float
+//   full    besides, each M[u, v] in a byte: lo + byte*step, with lo and step for every u
+// Nothing here is ever below the product that ds.num.dot_bf gives, to the last bit, so a row that is left
+// out by it could not have won. Those that remain are computed as before. With 129280 tokens strip takes
+// 530 MB and full 17.2 GB, so neither is on unless asked for.
+
+pub const MARKOV_OFF: u64 = 0
+pub const MARKOV_STRIP: u64 = 1
+pub const MARKOV_FULL: u64 = 2
+
+/// Tokens u whose products are made in one go: w2 is read once for all of them, a strip at a time.
+priv const TOGETHER: u64 = 32
+
+pub fn markov_mode(v: str) -> u64 fails { ds.BadModel } {
+    if v == "" || v == "off" { return MARKOV_OFF }
+    if v == "strip" { return MARKOV_STRIP }
+    if v == "full" { return MARKOV_FULL }
+    fail ds.BadModel { what: "expected markov-table off, strip or full, got $v" }
+}
+
+pub struct Markov {
+    mode: u64
+    all: u64            // strips
+    step: u64           // bytes of a token u: its strips, lo and step, up to a cache line, and then its rows
+    d: Vec<u8>
+}
+
+priv fn front(all: u64) -> u64 { (2*all + 8 + 63)/64*64 }
+
+/// Bytes of the table.
+pub fn markov_bytes(vocab: u64, mode: u64) -> u64 {
+    if mode == MARKOV_OFF { return 0 }
+    PAD + vocab*(front(strips(vocab)) + (if mode == MARKOV_FULL { ROWS*strips(vocab) } else { 0u64 }))
+}
+
+pub fn Markov.none() -> Markov { Markov { mode: MARKOV_OFF, all: 0, step: 0, d: [] } }
+
+/// From the BF16 rows of k values at w1 and w2 of d.
+pub fn Markov.build(d: [u8], w1: u64, w2: u64, k: u64, vocab: u64, mode: u64) -> Markov needs { std.tasks.Tasks } {
+    if mode == MARKOV_OFF { return Markov.none() }
+    let all = strips(vocab)
+    let size = markov_bytes(vocab, mode)
+    let step = (size - PAD)/vocab
+    let whole = mode == MARKOV_FULL
+    let out = Vec.filled<u8>(size, 0)
+    std.tasks.par_for_chunks_mut(mut out[PAD..], TOGETHER*step, |g: u64, mut part: [u8]| -> () {
+        let count = part.len()/step
+        let e = [std.bytes.load_u16_le(d, w1 + 2*(g*TOGETHER*k + i)) for i in 0..(count*k)]
+        let m = Vec.filled<f32>(if whole { count*vocab } else { 0u64 }, 0.0)
+        for s in 0..all {
+            let from = ROWS*s
+            let to = std.num.min(vocab, from + ROWS)
+            for u in 0..count {
+                let top = std.f32.from_bits(0xff800000)
+                for v in from..to {
+                    let x = ds.num.dot_bf(d, w2 + 2*v*k, e[(u*k)..((u + 1)*k)], k)
+                    // What is not a number stays, and nothing is below it then.
+                    if top == top && !(x <= top) { top = x }
+                    if whole { m[u*vocab + v] = x }
+                }
+                std.bytes.store_u16_le_slice(mut part, u*step + 2*s, half_above(top))
+            }
+        }
+        if whole {
+            let at = front(all)
+            for u in 0..count {
+                let (lo, each) = bytes_above(m[(u*vocab)..((u + 1)*vocab)], mut part[(u*step + at)..(u*step + at + vocab)])
+                std.bytes.store_u32_le_slice(mut part, u*step + 2*all, lo.to_bits())
+                std.bytes.store_u32_le_slice(mut part, u*step + 2*all + 4, each.to_bits())
+            }
+        }
+    })
+    Markov { mode, all, step, d: out }
+}
+
+/// The least half float that is not below x.
+priv fn half_above(x: f32) -> u16 {
+    let h = ds.num.half(x)
+    if !(ds.num.unhalf(h) < x) { return h }
+    // Away from zero is up for a positive one and down for a negative one; x is positive if h is a zero.
+    if (h & 32767) == 0 { 1 } else if h < 32768 { h + 1 } else { h - 1 }
+}
+
+/// The one way a byte is read, when the table is made and when it is used: a fused step, so that it never
+/// depends on how the compiler joins operations. It never falls as q grows.
+@inline(always)
+priv fn value(lo: f32, each: f32, q: u8) -> f32 { std.f32.fma(q.to_f32(), each, lo) }
+
+/// The row m in bytes, each the first or almost the first whose value is not below. Returns lo and step.
+priv fn bytes_above(m: [f32], mut q: [u8]) -> (f32, f32) {
+    let lo = std.f32.from_bits(0x7f800000)
+    let hi = std.f32.from_bits(0xff800000)
+    let finite = true
+    for x in m {
+        finite = finite && x.is_finite()
+        lo = if x < lo { x } else { lo }
+        hi = if x > hi { x } else { hi }
+    }
+    // Without bounds every row is looked at.
+    if !finite || !(hi - lo).is_finite() { return (std.f32.from_bits(0x7f800000), 0.0) }
+    let base = std.f32.max((hi - lo)/255.0, 1e-12)
+    let each = base
+    let more = std.f32.from_bits(0x34800000)        // 2^-22
+    while value(lo, each, 255) < hi { each = base*(1.0 + more); more *= 2.0 }
+    for i in 0..m.len() {
+        let c = std.f32.ceil((m[i] - lo)/each)
+        let b = (if c > 255.0 { 255.0f32 } else { c }).to_u8()
+        while value(lo, each, b) < m[i] { b += 1 }
+        q[i] = b
+    }
+    (lo, each)
+}
+
+/// No product of token u and a row of strip s is above this.
+@inline(always)
+pub fn Markov.peak(t: Markov, u: u64, s: u64) -> f32 { ds.num.unhalf(std.bytes.load_u16_le(t.d, PAD + u*t.step + 2*s)) }
+
+/// The same for each row of the strip, in their order. Only a full table has these.
+pub fn Markov.bounds(t: Markov, u: u64, s: u64, mut out: [f32; 64]) {
+    assert t.mode == MARKOV_FULL && s < t.all
+    let at = PAD + u*t.step
+    let lo = std.f32.from_bits(std.bytes.load_u32_le(t.d, at + 2*t.all))
+    let each = std.f32.from_bits(std.bytes.load_u32_le(t.d, at + 2*t.all + 4))
+    let from = at + front(t.all) + ROWS*s
+    let row = t.d[from..(from + 64)]
+    for i in 0..64 { out[i] = value(lo, each, row[i]) }
+}
+
+/// Compares every bound with its product: how many are below it. Zero, or the table is wrong.
+pub fn Markov.below(t: Markov, d: [u8], w1: u64, w2: u64, k: u64, vocab: u64) -> u64 needs { std.tasks.Tasks } {
+    if t.mode == MARKOV_OFF { return 0 }
+    let ids = [u for u in 0..vocab]
+    let bad = std.tasks.par_map(ids.view_of(), |u: u64| -> u64 {
+        let e = [std.bytes.load_u16_le(d, w1 + 2*(u*k + i)) for i in 0..k]
+        let some = [0.0f32; 64]
+        let count: u64 = 0
+        for v in 0..vocab {
+            let s = v/ROWS
+            if t.mode == MARKOV_FULL && v%ROWS == 0 { t.bounds(u, s, mut some) }
+            let x = ds.num.dot_bf(d, w2 + 2*v*k, e, k)
+            if t.peak(u, s) < x || (t.mode == MARKOV_FULL && some[v%ROWS] < x) { count += 1 }
+        }
+        count
+    })
+    let sum: u64 = 0
+    for b in bad { sum += b }
+    sum
+}

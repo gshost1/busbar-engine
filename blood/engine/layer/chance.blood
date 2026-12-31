@@ -1,0 +1,275 @@
+namespace ds.layer;
+
+// Tokens by chance without all logits. Softmax of logit/temp gives row r its share if the row with the largest
+// logit/temp + g wins, where the g of the rows are independent and -ln(-ln u) of a u spread evenly from 0 to 1
+// (Gumbel). So one draw is one search for a maximum, and quick.blood's bounds serve it as they serve the greedy
+// head: a row whose bound/temp + g is below what some row has exactly cannot win and is not read.
+//
+// The g of a row follows from the seed, the position and the row alone, so a run repeats with the same seed
+// whatever the lanes, the batch and the guesses are. It is another draw than ds.serve.Dice.pick makes from the
+// same seed: the shares are the same, the tokens are not.
+//
+// Shares are those of the exact logits as long as no bound is below its logit. The bounds are 5 deviations of a
+// rounding taken as random and no proof: a row whose rounding goes with the signs of the state can have a logit far
+// above its bound, and is then never drawn. So this is not the default, see --sampled-head.
+// A u has 52 bits, so shares below 1e-13 are coarse.
+// top_p below 1 needs the sum over all rows, so it takes the full head. So does a token whose best logit/temp is so
+// large that g is lost in the rounding, or is no number, and one with a row whose estimate is none.
+
+/// How a token is chosen: the largest logit/temp + g with the g that follow from key.
+@derive(Copy)
+pub struct Draw { temp: f64, key: u64 }
+
+/// The largest logit/temp that leaves g its first seven decimals.
+priv const MOST: f64 = 1e8
+
+pub fn Draw.of(temp: f64, seed: u64, pos: u64) -> Draw {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(seed)
+    b.push_u64_le(pos)
+    Draw { temp, key: std.hash.xxh64(b.view_of(), 0x6d61) }
+}
+
+/// The u of row r, above 0 and below 1.
+@inline(always) @overflow(wrap)
+priv fn Draw.even(c: Draw, r: u64) -> f64 {
+    let step: u64 = 0x9e3779b97f4a7c15
+    let one: u64 = 0xbf58476d1ce4e5b9
+    let two: u64 = 0x94d049bb133111eb
+    let z = c.key + (r + 1)*step
+    z = (z ^ (z >> 30))*one
+    z = (z ^ (z >> 27))*two
+    z = z ^ (z >> 31)
+    ((z >> 12).to_f64() + 0.5)/4503599627370496.0
+}
+
+@inline(always)
+priv fn Draw.score(c: Draw, logit: f32, u: f64) -> f64 {
+    logit.to_f64()/c.temp - std.f64.ln(0.0 - std.f64.ln(u))
+}
+
+/// No row whose logit is at most top has a score of bar or more if its u is below this. A little less than that, for the rounding.
+priv fn Draw.least(c: Draw, bar: f64, top: f32) -> f64 {
+    let need = bar - top.to_f64()/c.temp
+    std.f64.exp(0.0 - std.f64.exp(0.0 - need)*1.000001) - 1e-12
+}
+
+priv fn larger(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+priv fn keep_score(sh: Shared, at: u64, v: f64) {
+    let b = v.to_bits()
+    sh.best[at].store((b & 0xffffffff).to_u32(), .Relaxed)
+    sh.best[at + 1].store((b >> 32).to_u32(), .Relaxed)
+}
+
+priv fn kept_score(sh: Shared, at: u64) -> f64 {
+    std.f64.from_bits(sh.best[at].load(.Relaxed).to_u64() | (sh.best[at + 1].load(.Relaxed).to_u64() << 32))
+}
+
+/// Whether draw_heads can be asked.
+pub fn draws(m: ds.Model, sh: Shared) -> bool { m.quick.len() != 0 && !sh.all_scores }
+
+/// heads with a choice for each of the tokens ts, and which of these need all logits instead. Three meetings.
+pub fn draw_heads(m: ds.Model, sh: Shared, mut ln: Lane, dump: [u8], ts: [u64], how: [Draw]) -> (Vec<u64>, Vec<bool>) needs { std.sys.Stdio } {
+    let hp = m.hp
+    let n = hp.n
+    let wide = ds.HC*n
+    let to = m.out
+    assert to.cols == n && to.rows == hp.vocab && ts.len() <= MAX_T && ts.len() == how.len()
+    let cur = Vec.filled<f32>(n, 0.0)
+    let xn = Vec.filled<f32>(n, 0.0)
+    let xb = Vec.filled<u16>(ts.len()*n, 0)
+    // As in heads.
+    for k in 0..ts.len() {
+        let t = ts[k]
+        for i in 0..n {
+            let sum = ln.x[t*wide + i] * ln.pre[t*ds.HC]
+            for s in 1..ds.HC { sum = sum + ln.x[t*wide + s*n + i] * ln.pre[t*ds.HC + s] }
+            cur[i] = sum
+        }
+        ds.num.rms_weight(cur, n, hp.eps, m.data.view_of(), m.out_norm.at, mut xn, 0)
+        for i in 0..n { xb[k*n + i] = ds.num.bf(xn[i]) }
+    }
+    let (out, looked, lost) = drawn(m, sh, mut ln, xb, how)
+    if m.head != ds.quick.CHECK { return (out, lost) }
+    for k in 0..ts.len() { sh.best[(ln.id*MAX_T + k)*6 + 2].store(looked[k], .Relaxed) }
+    meet(sh, mut ln)
+    let rows = Vec.filled<u64>(ts.len(), 0)
+    for k in 0..ts.len() { for lane in 0..sh.lanes { rows[k] += sh.best[(lane*MAX_T + k)*6 + 2].load(.Relaxed).to_u64() } }
+    let _ = exact_heads(m, sh, mut ln, dump, ts)
+    // Only the choice of lane 0 leaves the engine.
+    if ln.id != 0 { return (out, lost) }
+    let real: Vec<u64> = []
+    for k in 0..ts.len() {
+        if lost[k] { real.push(out[k]); continue }
+        let high = std.f64.from_bits(0xfff0000000000000)
+        let row: u64 = 0
+        for r in 0..to.rows {
+            let v = how[k].score(get(sh.f, sh.vocab + k*to.rows + r), how[k].even(r))
+            if v > high { high = v; row = r }
+        }
+        std.sys.Stdio.eprintln("draw check: ${if row == out[k] { "same" } else { "DIFFERENT" }} full=$row short=${out[k]} rows=${rows[k]}")
+        real.push(row)
+    }
+    (real, lost)
+}
+
+/// The steps of short_heads with scores for logits. Also how many rows this lane read, and what draw_heads says of the tokens.
+priv fn drawn(m: ds.Model, sh: Shared, mut ln: Lane, xb: [u16], how: [Draw]) -> (Vec<u64>, Vec<u32>, Vec<bool>) {
+    let nt = how.len()
+    let d: [u8] = m.data.view_of()
+    let n = m.hp.n
+    let to = m.out
+    let size = ds.quick.ROWS
+    let xs = [ds.quick.State.of(xb[(k*n)..((k + 1)*n)]) for k in 0..nt]
+    let low = std.f32.from_bits(0xff800000)
+    let none = std.f64.from_bits(0xfff0000000000000)
+    let all = ds.quick.strips(to.rows)
+    let w = std.mem.replace(mut ln.work, Work.none())
+    if w.est.len() < size*nt*all {
+        w.strips = Vec.filled<u64>(all, 0)
+        w.est = Vec.filled<f32>(size*nt*all, 0.0)
+        w.top = Vec.filled<f32>(size*nt*all, 0.0)
+        w.peaks = Vec.filled<f32>(2*nt*all, 0.0)
+    }
+    let mine: u64 = 0
+    let strip_at = sh.tree.part(ln.id,sh.lanes,all)
+    let strip_end = if sh.tree.fixed { sh.tree.part(ln.id+1,sh.lanes,all) } else { all }
+    loop {
+        let from = if sh.tree.fixed { strip_at } else { sh.jobs[ROUTER*APART].fetch_add(ds.quick.CLAIM, .Relaxed) }
+        strip_at += ds.quick.CLAIM
+        if from >= strip_end { break }
+        for s in from..std.num.min(strip_end, from + ds.quick.CLAIM) {
+            for k in 0..nt {
+                let at = size*(nt*mine + k)
+                let (e, t) = ds.quick.scan(m.quick, n, s, false, xs[k], mut w.est[at..(at + size)], mut w.top[at..(at + size)])
+                w.peaks[2*(nt*mine + k)] = e
+                w.peaks[2*(nt*mine + k) + 1] = t
+            }
+            w.strips[mine] = s
+            mine += 1
+        }
+    }
+    // The exact score of the row that has the best by its estimate, for each lane; a row has to reach the largest of them.
+    let first = Vec.filled<u64>(nt, to.rows)
+    let logits = Vec.filled<f32>(nt, low)
+    let highs = Vec.filled<f64>(nt, none)
+    for k in 0..nt {
+        let c = how[k]
+        let high = none
+        let odd: u32 = 0                // a row whose estimate is no number: a weight or the state is none
+        for i in 0..mine {
+            let at = i*nt + k
+            let least = c.least(high, w.peaks[2*at])
+            for j in 0..size {
+                let r = size*w.strips[i] + ds.quick.place(j)
+                if r < to.rows && !w.est[size*at + j].is_finite() { odd = 1 }
+                let u = c.even(r)
+                if u < least || r >= to.rows { continue }
+                let v = c.score(w.est[size*at + j], u)
+                if v > high { high = v; first[k] = r }
+            }
+        }
+        if first[k] < to.rows {
+            logits[k] = ds.num.dot_bf(d, to.at + 2*first[k]*n, xb[(k*n)..((k + 1)*n)], n)
+            highs[k] = c.score(logits[k], c.even(first[k]))
+        }
+        keep_score(sh, (ln.id*MAX_T + k)*6, highs[k])
+        sh.best[(ln.id*MAX_T + k)*6 + 4].store(odd, .Relaxed)
+    }
+    meet(sh, mut ln)
+    // The lower bits of the strips where a row may still reach that, and again the best by its estimate.
+    let bars = Vec.filled<f64>(nt, none)
+    let odds = Vec.filled<bool>(nt, false)
+    for k in 0..nt {
+        for lane in 0..sh.lanes {
+            bars[k] = larger(bars[k], kept_score(sh, (lane*MAX_T + k)*6))
+            if sh.best[(lane*MAX_T + k)*6 + 4].load(.Relaxed) != 0 { odds[k] = true }
+        }
+    }
+    let good = Vec.filled<f64>(nt, none)
+    let next = Vec.filled<u64>(nt, to.rows)
+    for i in 0..mine {
+        for k in 0..nt {
+            let c = how[k]
+            let at = i*nt + k
+            let least = c.least(bars[k], w.peaks[2*at + 1])
+            let alive = false
+            for j in 0..size {
+                let r = size*w.strips[i] + ds.quick.place(j)
+                let u = c.even(r)
+                // Not below, here and later, so that a state with NaN looks at every row.
+                if u < least || r >= to.rows || c.score(w.top[size*at + j], u) < bars[k] { continue }
+                alive = true
+                break
+            }
+            if !alive { w.peaks[2*at + 1] = low; continue }
+            let (e, t) = ds.quick.scan(m.quick, n, all + w.strips[i], true, xs[k], mut w.est[(size*at)..(size*(at + 1))], mut w.top[(size*at)..(size*(at + 1))])
+            w.peaks[2*at + 1] = t
+            least = c.least(good[k], e)
+            for j in 0..size {
+                let r = size*w.strips[i] + ds.quick.place(j)
+                let u = c.even(r)
+                if u < least || r >= to.rows { continue }
+                let v = c.score(w.est[size*at + j], u)
+                if v > good[k] { good[k] = v; next[k] = r }
+            }
+        }
+    }
+    let wins = first.clone()
+    for k in 0..nt {
+        if next[k] < to.rows && next[k] != first[k] {
+            let x = ds.num.dot_bf(d, to.at + 2*next[k]*n, xb[(k*n)..((k + 1)*n)], n)
+            let v = how[k].score(x, how[k].even(next[k]))
+            if v > highs[k] || (v == highs[k] && next[k] < wins[k]) { highs[k] = v; wins[k] = next[k]; logits[k] = x }
+        }
+        keep_score(sh, (ln.id*MAX_T + k)*6 + 2, highs[k])
+    }
+    meet(sh, mut ln)
+    // The rows that are left. A score has two words, so the last ones go where nobody reads before the next meeting.
+    let looked = Vec.filled<u32>(nt, 2)
+    for k in 0..nt {
+        let c = how[k]
+        let bar = none
+        for lane in 0..sh.lanes { bar = larger(bar, kept_score(sh, (lane*MAX_T + k)*6 + 2)) }
+        for i in 0..mine {
+            let at = i*nt + k
+            let least = c.least(bar, w.peaks[2*at + 1])
+            for j in 0..size {
+                let r = size*w.strips[i] + ds.quick.place(j)
+                let u = c.even(r)
+                if u < least || r >= to.rows || r == first[k] || r == next[k] || c.score(w.top[size*at + j], u) < bar { continue }
+                looked[k] += 1
+                let x = ds.num.dot_bf(d, to.at + 2*r*n, xb[(k*n)..((k + 1)*n)], n)
+                let v = c.score(x, u)
+                if v > highs[k] || (v == highs[k] && r < wins[k]) { highs[k] = v; wins[k] = r; logits[k] = x; bar = larger(bar, v) }
+            }
+        }
+        let slot = (ln.id*MAX_T + k)*6
+        keep_score(sh, slot, highs[k])
+        sh.best[slot + 4].store(wins[k].to_u32(), .Relaxed)
+        sh.best[slot + 5].store(logits[k].to_bits(), .Relaxed)
+    }
+    if ln.id == 0 && !sh.tree.fixed { sh.jobs[ROUTER*APART].store(0, .Relaxed) }
+    meet(sh, mut ln)
+    let out: Vec<u64> = []
+    let lost: Vec<bool> = []
+    for k in 0..nt {
+        let high = none
+        let row = to.rows
+        let logit = low
+        for lane in 0..sh.lanes {
+            let slot = (lane*MAX_T + k)*6
+            let v = kept_score(sh, slot)
+            let r = sh.best[slot + 4].load(.Relaxed).to_u64()
+            if v > high || (v == high && r < row) { high = v; row = r; logit = std.f32.from_bits(sh.best[slot + 5].load(.Relaxed)) }
+        }
+        out.push(if row < to.rows { row } else { 0 })
+        // All lanes say the same. Written so that a NaN is lost too.
+        lost.push(odds[k] || !(row < to.rows && std.f64.abs(logit.to_f64()/how[k].temp) <= MOST))
+        // The one logit digest gets to see.
+        if ln.id == 0 { put(sh.f, sh.vocab + k*to.rows, logit) }
+    }
+    ln.work = move w
+    (out, looked, lost)
+}

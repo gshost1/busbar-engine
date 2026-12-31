@@ -1,0 +1,2973 @@
+namespace ds.relay;
+
+// One stage of the relay: a process that owns layers [first, last). The stages form a ring. Each
+// one connects to the next, the last to the first, and data travels in that direction only:
+// stage 0 turns tokens into streams, the state of every step goes from stage to stage, and the
+// last stage sends the chosen token back to stage 0.
+//
+// Threads: the lanes run layers as in a single process. One more thread owns the sockets, the
+// timers and, in stage 0, the choice of what to run next. Messages reach lane 0 in the order they
+// came, lane 0 shows a step to the other lanes (one meeting between steps, none inside layers),
+// and what it produces goes back to the network thread in the same order. So rollbacks need no
+// locks: a step after a rollback simply starts at an earlier position (layer.blood, Shared.new).
+// Steps that a rollback made useless are not computed: CANCEL overtakes them (wire.blood).
+//
+// Many prompts on one load: stage 0 takes --runs FILE instead of a prompt. Every line of FILE is one
+// run, words KEY=VALUE between spaces; empty lines and lines that begin with # do not count:
+//   label=NAME         printed with the result; default: the number of the run, from 1
+//   tokens=A,B,..      the prompt, or prompt=LENGTH [offset=N] for a made-up one
+//   steps=N            most tokens to generate
+//   stop=A,B,..        ends the run early after any of these tokens, which is still printed
+//   cancel=N           gives the run up once N of its tokens, prompt included, are through; it prints what it has
+//   batch= flight= guess= lookup= lookup-min= depth= spark= spark-min= values=    as the options with these names
+// What a line leaves out comes from the option of that name (--steps, --stop, --lookup ..), then from
+// its default. All lines are checked before anything is loaded.
+//
+// Many chats at once: --chats N, the same at every stage, lets N runs go round the ring side by side. A run
+// waits for one of N places, in the order of the file, and prints its result when it is done, so results come
+// in another order than runs; label tells them apart. No run changes the tokens of another. More options:
+//   --together N       a stage computes up to N waiting one-token steps, also of different chats, in one go; or N - 1 and a
+//                      piece of a prompt, or pieces of up to N prompts, at most 32 tokens
+//                      (default with several chats 4, in the last stage 16, else 1); each stage may have its own. The
+//                      last stage reads the whole output matrix for every call, by far the most of what it reads
+//   --chunk N          tokens of a prompt per step while other chats generate (default 8, at most batch), stage 0
+//   --window S         gives all runs up S seconds after the first moment at which every place has a token of its run, stage 0. They
+//                      print what they have, with cancelled=1, and all lines about the stages follow as ever
+//   --wire f32|bf16    streams between stages as they are (default) or rounded to half the bytes, which changes
+//                      the output; the same at every stage
+//   --memory GB        refuse to start if weights, buffers and the places of all chats need more; default: what the
+//                      machine has, less 1 GB
+//   --check N          for one process that holds all layers, with 1 to 8 chats: a pass runs a chat's last real token and up to N guesses
+//                      behind it, at most 15, all at once; default 0: off. A chat has one pass at a time, and the next one begins behind the
+//                      last right guess. Lookup and drafter work for every chat then, --spark-min is 0 unless given, and how many guesses
+//                      are worth their time follows from the passes so far (check.blood); with --check-all 1 all of them go. In report:,
+//                      steps are passes then: tokens_per_trip is words per pass, and checks=N checked=N count passes and guesses in them
+//   --delay US[:US[:PERCENT[:COPY_US]]]    for tests (COPY_US delays lane 1 on a chat copy): a step takes at least this long, and the second number more for every further token
+// With --chats 2 or more only runs whose own line has lookup=N guess, and only while fewer steps are on their way than
+// there are stages; the drafter works for a single chat. --check has other rules.
+//
+// As soon as a run is done, stage 0 writes to standard output, in this order:
+//   run: NAME
+//   prompt: A B ..
+//   tokens: A B ..
+//   values: H H ..     only with values=1
+//   report: prompt_tokens=N prompt_us=N tokens=N gen_us=N hits=N rollbacks=N guessed=N unmatched=N stopped=0|1
+//           lookup_hits=N lookup_misses=N spark_guessed=N spark_hits=N spark_misses=N trip_us=N
+//           drafts=N draft_us=N observe_us=N late_us=N drafts_cut=N
+//           chat=N cancelled=0|1 start_us=N end_us=N queue_us=N tokens_per_s_x1000=N tokens_per_trip_x1000=N          (all on one line)
+// After the last run come one line per stage, in the order of the ring, and one for everything:
+//   stage: layers=A-B calls=N steps=N prompt_tokens=N dropped=N wall_us=N busy_us=N busy_x1000=N call_us=N step_us=N
+//          queue_us=N queue_max_us=N queue_len_x1000=N gap_us=N gaps=N idle_us=N
+//   total: runs=N chats=N prompt_tokens=N tokens=N wall_us=N tokens_per_s_x1000=N steps=N tokens_per_trip_x1000=N
+// tokens counts all generated ones; gen_us is the time of all but the first, which prompt_us includes.
+// hits and rollbacks count all guesses, guessed and unmatched those of the lookup. trip_us is the mean
+// time from sending a one-token step to its result, queue_us the part of it spent waiting in front of busy
+// stages. tokens_per_s: the generated tokens but the first over gen_us; tokens_per_trip: the same tokens over
+// the one-token steps that came back, useless ones too, so without guesses it is 1. start_us and end_us
+// count from when all stages were ready, and so does total's wall_us, up to the last result; its tokens are all generated ones.
+// stage: calls are what the lanes were given in one go, steps the one-token steps in them; call_us is the mean time of a call with
+// steps, less the share of a prompt's tokens beside them, step_us the same time per step. wall_us goes from the first step to the last. A call's time is that of its layers, without
+// packing states. A step waits (queue) from when it has been read in full until its layers begin; queue_len is the mean number that wait.
+// gap_us: from the end of one call's layers to the begin of the next one's when that was already waiting, the mean of all gaps; idle_us: all the time in which nothing was there to do.
+// time: where a one-token step spends its time in a stage, means in us: receive, from its header to its last byte; queue, until lane 0
+// takes it; prepare, until the layers begin; call, all of the call it is in (stage: has only its share, and counts every call once, however
+// many steps wait for it); pack, until its state is packed, behind those of the others; hand, until the network thread has it; send, until
+// the kernel has all of it. net_late_us: how long the network thread waited for a core each time it was woken, net_x1000 how much it ran.
+// round: the same added up over all stages beside trip_us, the measured mean from sending a step to its result. rest_us is what no
+// stage saw: links, socket buffers, and messages the network thread had not begun to read. prompt, writing and empty_x1000: how the places for chats
+// spent the time of total:. A chat in its prompt or an empty place gives no tokens, so chats / tokens per s is longer than a trip.
+// draft_us is the mean time of a draft, observe_us that of taking in states without one, both on the
+// lanes of stage 0. late_us: how long steps of real tokens waited in all for a draft that had begun;
+// drafts_cut: how many drafts were given up between two layers of the drafter for such a step.
+// Every stage writes to standard error after each run: "stage A-B: run I: N steps of one token, U us
+// each; ..". Without --runs the output has neither run: nor report:.
+//
+// Guesses. Stage 0 sends steps of guessed tokens behind the real ones and rolls back when a result
+// shows that one was wrong, so guesses change the time a run takes and never its tokens. They come from
+//   the lookup (guess.blood): what followed the last place with the same latest tokens;
+//   the drafter (spark.blood), a small model on the lanes of stage 0. It reads states of the last
+//     layers, which the last stage sends with every result (WANT_STATES).
+// With both, a match of the lookup goes first; it has to be longer then (lookup-min, default 6).
+// When a result comes, the step of the real token goes out first, if it is not on its way as a right
+// guess. Then the lanes get the states with the request for a draft, which waits for all steps that
+// are there: only a draft that has begun can hold up a step, for one layer of the drafter at most. Every real token is drafted from, also
+// while guesses are on their way: a draft that agrees with those adds what goes past them, one that
+// does not is ignored. ring_sim.py compares this with other ways.
+//
+// A connection that closes before BYE, a peer that is silent for the timeout, a step without a
+// result, and any message that does not fit end the process with an error, which goes to both
+// neighbours first.
+//
+// A trap ends the process at once, so it cannot say anything to its neighbours. Every stage has a
+// second small process for that (words.blood), which tells the next stage what the log says last.
+
+priv const IN: u64 = 0
+priv const OUT: u64 = 1
+priv const MS: u64 = 1000000
+priv const SEC: u64 = 1000000000
+/// How long a stage that lost a neighbour waits for the reason, from words.blood or the other neighbour.
+/// A lost next stage gets a little more: when both ends of a connection lose it, the one that was reading knows more.
+priv const GRACE: u64 = 2000000000
+priv const SIDES: [str; 2] = ["previous stage", "next stage"]
+priv const T_IN: std.sys.Token = std.sys.Token { raw: 1 }
+priv const T_OUT: std.sys.Token = std.sys.Token { raw: 2 }
+priv const T_WAKE: std.sys.Token = std.sys.Token { raw: 3 }
+
+/// Jobs that never leave stage 0. DRAFT: the states of nt real tokens at pos; body: the token behind
+/// them u64, how many guesses to make u64, the states; flags: with several chats the number of the run, as the stand-in for
+/// the drafter cannot count runs then. DRAFTED, the answer: when it began u64, when it
+/// ended u64, then the guesses, token u64 and confidence f32 each.
+priv const DRAFT: u32 = 100
+priv const DRAFTED: u32 = 101
+priv const DRAFT_HEADER: u64 = 32    // start, end, catch-up ns and newly fused states
+/// With --serve. RESUME: a run of the chat begins at pos; body: the copy its rings are taken from u64 or ds.serve.NONE, then how it
+/// chooses its tokens: temp and top_p as f64, seed u64; then where the text before pos is from: ds.serve.NONE, the chat's own; SHELF, ds.store loaded it;
+/// or the chat whose copy that is; and how many positions the chat has rows of itself. SNAP: lane 0 copies the rings of the chat, which stands at pos; body: where to u64, and the
+/// number of the copy u64. SNAPPED, the answer: the number; DROPPED: there is none, as the run was given up.
+priv const RESUME: u32 = 102
+priv const SNAP: u32 = 103
+priv const SNAPPED: u32 = 104
+/// With --store. KEEP: lane 0 hands the chat, which stands at pos, to the thread that saves; body: its count (ds.store.Marks), one past the highest
+/// position in the rings, whether the run named the place, whether the drafter gets states, u64 each. FENCE comes back once no job before it writes rows.
+priv const KEEP: u32 = 105
+priv const FENCE: u32 = 106
+/// Several chats in one process: lane 0 asks with it for the steps that follow from the results it sent, and gets it back behind them. Without
+/// it lane 0 would begin the next call with the first of them, and the rest would wait for a whole call.
+priv const GO: u32 = 107
+priv const SHELF: u64 = 0xfffffffffffffffe
+
+/// Where a token of a run came from.
+priv const REAL: u64 = 0
+priv const SCRIPT: u64 = 1
+priv const LOOKUP: u64 = 2
+priv const SPARK: u64 = 3
+
+/// Most guesses in a pass with --check.
+priv const CHECKS: u64 = 15
+
+/// A message on its way through the lanes, in both directions.
+priv struct Job { kind: u32, flags: u32, chat: u64, epoch: u64, pos: u64, nt: u64, body: std.bytes.Bytes,
+                 at: u64,       // when it was there in full
+                 wait: u64 }    // us it waited in the stages before
+
+priv fn Job.new(kind: u32, chat: u64, epoch: u64, pos: u64, move body: std.bytes.Bytes) -> Job {
+    Job { kind, flags: 0, chat, epoch, pos, nt: 0, body: move body, at: 0, wait: 0 }
+}
+
+/// One run of stage 0.
+priv struct Task {
+    label: str          // "": the only run of a command line without --runs
+    stop: Vec<u64>      // tokens that end the run
+    toks: Vec<u64>      // the prompt, then the known tokens, then guesses that are on their way
+    prompt: u64
+    steps: u64
+    batch: u64
+    flight: u64         // steps on their way at one time
+    guess: Vec<u64>     // guess for every generated token, for tests; may end early
+    lookup: ds.guess.Lookup
+    spark: u64          // most guesses of a draft; 0: no drafter
+    views: bool         // which reads views (ds.layer.View)
+    least: f32          // a draft ends before the first guess of lower confidence
+    digest: bool
+    check: u64          // most guesses in one pass with the real token; 0: every guess is a step of its own
+    all: bool           // no guess is left out because it is not worth its time
+    cancel: u64         // the run is given up once so many of its tokens are through; 0: never
+}
+
+priv const HELLO_FIXED: u64 = 64
+priv struct Conf {
+    kernels: [u64; 6]    // dense, head, routed bits, shared bits, skip bits, most
+    heads: ds.Model     // this stage's layers without weights
+    far: u64            // one past the last layer of the model that reads the Engram table; 0: none does
+    run: ds.wire.Run
+    vocab: u64
+    marks: Vec<u64>     // of the tensors in this stage's files, its own layers or not; 0: unknown
+    into: ds.hop.Plan
+    listen: std.sys.SocketAddr
+    next: std.sys.SocketAddr
+    timeout: u64        // longest silence of a neighbour
+    connect: u64        // longest wait for both neighbours
+    ready: u64          // longest wait for all stages to load
+    step: u64           // longest wait for a result
+    chats: u64
+    chunk: u64          // tokens of a prompt per step while other chats generate
+    window: u64         // ns; 0: runs go on to their end
+    checks: bool        // some run has guesses checked in one pass
+    gather: bool        // lane 0 asks for GO when too few steps wait for a full call
+    serve: bool         // runs come from standard input (serve.blood)
+    copies: u64         // then: of its rings that a chat may have
+    args: Vec<str>      // then: the command line
+    most: [u64; 2]      // then: the largest check and spark of a run
+    prefill: u64        // tokens of a prompt per step while no other chat generates (prefill.blood); 0: at most batch
+}
+
+/// What came of one run.
+priv struct Score {
+    made: Vec<u64>
+    digests: Vec<u64>
+    hits: Vec<u64>          // by source
+    misses: Vec<u64>
+    draft_hash: u64         // --serve --values: compare checked proposals across resumed runs
+    sparks: u64             // guesses of the drafter that were sent
+    drafts: u64
+    cut: u64                // drafts given up for a step of a real token
+    draft_ns: u64
+    observes: u64
+    observe_ns: u64
+    late_ns: u64
+    trips: u64
+    trip_ns: u64
+    wait_us: u64            // of the one-token steps in trips
+    back: u64               // one-token steps that came back, useless ones too
+    start: u64
+    prompt_ns: u64
+    gen_ns: u64
+    checks: u64             // passes with guesses in them
+    checked: u64            // guesses in those
+}
+
+priv fn Score.new() -> Score { 
+    Score { checks: 0, checked: 0, made: [], digests: [], hits: [0, 0, 0, 0], misses: [0, 0, 0, 0], sparks: 0, draft_hash: 0, drafts: 0, cut: 0, draft_ns: 0, observes: 0, observe_ns: 0,
+            late_ns: 0, trips: 0, trip_ns: 0, wait_us: 0, back: 0, start: 0, prompt_ns: 0, gen_ns: 0 }
+}
+
+priv fn total(v: [u64]) -> u64 { v[SCRIPT] + v[LOOKUP] + v[SPARK] }
+
+/// Of all runs together.
+priv struct Stats {
+    steps: u64              // one-token steps sent on
+    step_bytes: u64
+    batches: u64
+    batch_tokens: u64
+    batch_bytes: u64
+    ahead: u64              // Engram rows the kernel was asked for ahead of their step
+    largest: u64
+}
+
+priv linear struct Wires {
+    conf: Conf
+    tasks: Vec<Task>
+    jobs: std.sync.Sink<Job>
+    outs: std.sync.Channel<Job>
+    poller: std.sys.Poller
+    urgent: std.sync.Shared<std.sync.Atomic<u64>>      // counts the steps of real tokens given to the lanes
+    asks: std.sync.Channel<ds.serve.Ask>
+    front: ds.store.Front
+}
+
+priv struct Sent { epoch: u64, pos: u64, nt: u64, flags: u32, at: u64 }
+
+/// Where the one-token steps spent their time in the network thread, ns in all.
+priv struct Path { receive: u64, hand: u64 }
+
+/// How long this thread has run, how long it waited for a core, and how often it got one.
+priv fn turns() -> [u64; 3] needs { std.sys.Fs } {
+    let raw: Vec<u8> = std.sys.Fs.read("/proc/thread-self/schedstat") ?? []
+    let out: [u64; 3] = [0, 0, 0]
+    let k: u64 = 0
+    for word in std.text.from_utf8_lossy(raw).split(" ") {
+        if k < 3 { out[k] = std.num.parse_u64(word.trim()) ?? 0 }
+        k += 1
+    }
+    out
+}
+
+/// Only between the network thread of stage 0 and its lanes: a step of a prompt.
+priv const PROMPTS: u32 = 256
+/// Also: the next job is another step for the same call.
+priv const MORE: u32 = 512
+
+/// Whether a step is one of a generated token, alone or with guesses to check, and no piece of a prompt.
+priv fn is_step(flags: u32, nt: u64) -> bool { nt == 1 || (flags & ds.wire.WANT_ALL) != 0 }
+
+/// One place for a run. The first five are kept by every stage, the rest by stage 0.
+priv struct Chat {
+    epoch: u64
+    live: u64               // steps of earlier epochs are cancelled; ahead of epoch until ROLLBACK is here
+    next_pos: u64           // where the next step from the stage before starts
+    known: Vec<u64>         // tokens of the steps announced so far; only good for reading ahead
+    high: u64               // one past the highest position ever run
+    number: u64             // of the run, from 1; 0: none
+    open: bool              // false while a lone chat waits for RESTART to come round
+    task: Task
+    score: Score
+    good: u64               // toks[0..good] are real
+    from: Vec<u64>          // source of every token behind the prompt
+    plan: Vec<u64>          // guesses of the drafter that follow the last of toks, not sent yet
+    source: u64             // with --check: where those in plan came from
+    waiting: bool           // with --check: the next pass waits for a draft
+    hoped: f64              // with --check: how many of the guesses in the pass should be right
+    trust: ds.check.Trust
+    first_epoch: u64        // of this run
+    fresh: u64              // when the last step of a real token was sent
+    sent: u64
+    flying: Vec<Sent>
+    flying_first: u64
+    current: u64            // how many of them are of this epoch
+    began: u64
+    // with --serve
+    past: ds.serve.Past
+    ran: u64                // toks[0..ran] have been run, for good
+    reused: u64
+    cuts: Vec<u64>          // positions of the prompt at which the rings are to be copied, the next one first
+    dice: ds.serve.Dice
+    // with --store
+    named: Vec<u64>         // save= of the run
+    keeps: Vec<[u64; 2]>    // positions of the prompt to be saved, and whether the run named them, the next one first
+    kept: u64               // the last one that was, of the text in the place
+    count: u64              // see ds.store.Marks
+    loading: u64            // 1: the run waits for ds.store; 2: and was given up
+    own: [u64; 2]           // meanwhile: what Past.begin said
+}
+
+priv fn Chat.new() -> Chat {
+    Chat { epoch: 0, live: 0, next_pos: 0, known: [], high: 0, number: 0, open: false, task: Task.none(), score: Score.new(), good: 0, from: [],
+           plan: [], source: REAL, waiting: false, hoped: 0.0, trust: ds.check.Trust.new(), first_epoch: 0, fresh: 0, sent: 0, flying: [], flying_first: 0, current: 0, began: 0,
+           past: ds.serve.Past.new(), ran: 0, reused: 0, cuts: [], dice: ds.serve.Dice.none(),
+           named: [], keeps: [], kept: 0, count: 0, loading: 0, own: [0, 0] }
+}
+
+/// Puts a run in the place. Everything about the last one is replaced here; RESTART does the same in the other stages.
+priv fn Chat.begin(mut c: Chat, t: Task, number: u64, now: u64) {
+    c.task = t.clone()
+    c.number = number
+    c.score = Score.new()
+    c.good = c.task.prompt
+    c.from = []
+    c.plan = []
+    c.waiting = false
+    c.trust = ds.check.Trust.new()
+    c.sent = 0
+    c.first_epoch = c.epoch
+    c.began = now
+}
+
+priv struct Net {
+    conf: Conf
+    l: Vec<ds.wire.Link>    // [IN] from the stage before, [OUT] to the stage after
+    refused: str            // why the last caller was turned away
+    next_dial: u64
+    chats: Vec<Chat>
+    lost: str               // which connection was lost and how; "": none
+    lost_at: u64
+    words: ds.wire.Link     // from the second process of the stage before, once it is lost
+    bye_in: bool
+    bye_out: bool
+    // stage 0
+    tasks: Vec<Task>
+    turn: u64               // tasks[turn] is the next to get a place
+    first: u64              // the chat whose prompt goes first
+    asked: bool             // READY is on its way round
+    going: bool             // all are ready
+    over: bool
+    until: u64              // when all runs are given up; 0: not known yet, or never
+    stages: u64
+    chunks: u64             // steps of prompts in the lanes of this stage
+    drafts: Vec<Job>        // for the lanes, as soon as the steps are on their way
+    moved: u64              // time of the last progress
+    began: u64
+    ended: u64
+    sum: Score              // of all runs that are over: back, and what follows
+    runs: u64
+    prompts: u64
+    tokens: u64
+    later: u64              // of these, all but the first of every run
+    path: Path
+    st: Stats
+    pace: ds.check.Pace
+    behind: u64             // results of the last call of checks that are still to come
+    copied: u64             // copies of rings asked for so far
+    round: u64              // with conf.gather: results on their way through the loop
+    owed: bool              // lane 0 waits for GO
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+priv fn name(r: ds.wire.Run) -> str { "stage ${r.first}-${r.last}" }
+
+/// Tells both neighbours, then ends the process.
+priv fn die(mut n: Net, why: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Process } {
+    end(mut n, why, "${name(n.conf.run)}: $why")
+}
+
+priv fn end(mut n: Net, why: str, text: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Process } {
+    say("${name(n.conf.run)}: error: $why")
+    let body: [u8] = text
+    let until = std.perf.now_ns() + SEC
+    for side in 0..2 {
+        if n.l[side].fd < 0 { continue }
+        n.l[side].queue(ds.wire.head(n.conf.run, ds.wire.FAIL, 0, 0, 0, 0, 0, 0, body), 0)
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(body)
+        n.l[side].queue(move copy, 0)
+        while n.l[side].flush() && !n.l[side].idle() && std.perf.now_ns() < until {}
+    }
+    std.sys.Process.exit(1)
+}
+
+priv fn put(mut l: ds.wire.Link, r: ds.wire.Run, move j: Job, now: u64) {
+    let Job { kind, flags, chat, epoch, pos, nt, body, wait, .. } = move j
+    l.queue(ds.wire.head(r, kind, flags, chat, epoch, pos, nt, wait, body.view_of()), now)
+    l.queue(move body, now)
+}
+
+/// A message without a body or anything else.
+priv fn note(mut l: ds.wire.Link, r: ds.wire.Run, kind: u32, chat: u64, epoch: u64, now: u64) {
+    put(mut l, r, move Job.new(kind, chat, epoch, 0, std.bytes.Bytes.new()), now)
+}
+
+/// Compares marks with those at d[at..], step bytes apart. Two models can share the metadata and
+/// differ in weights; neighbours own different layers, but their files have tensors in common.
+priv fn clash(mine: [u64], layers: u64, d: [u8], at: u64, step: u64) -> str {
+    for i in 0..mine.len() {
+        let other = std.bytes.load_u64_le(d, at + i*step)
+        if mine[i] != 0 && other != 0 && mine[i] != other {
+            return "different weights: its ${ds.all_names(layers, mine.len() - layers*ds.T_COUNT - 3)[i]} is not the one in this side's files"
+        }
+    }
+    ""
+}
+
+/// READY as this stage passes it on: its own marks added to what d has of the stages before.
+priv fn merged(mine: [u64], d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(16*mine.len())
+    for i in 0..mine.len() {
+        let mark = if d.len() > 0 { std.bytes.load_u64_le(d, 16*i) } else { 0u64 }
+        let count = if d.len() > 0 { std.bytes.load_u64_le(d, 16*i + 8) } else { 0u64 }
+        out.push_u64_le(if mark != 0 { mark } else { mine[i] })
+        out.push_u64_le(count + (if mine[i] != 0 { 1u64 } else { 0u64 }))
+    }
+    out
+}
+
+priv fn u64s(a: u64, b: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(a)
+    out.push_u64_le(b)
+    out
+}
+
+/// The tokens at pos are on their way. Has the kernel read this stage's Engram rows of them and
+/// tells the next stage. If a rollback makes the step useless, so was the read, and no more.
+priv fn ahead(mut n: Net, c: u64, toks: [u64], pos: u64, now: u64) needs { std.sys.Fs } {
+    let r = n.conf.run
+    if r.first >= n.conf.far { return }
+    n.chats[c].known.truncate(pos)
+    for t in toks { n.chats[c].known.push(t) }
+    let at = ds.layer.engram_places(n.conf.heads, n.chats[c].known, pos, toks.len())
+    ds.parts.expect_reads(n.conf.heads.files, at, 2*n.conf.heads.hp.row_width)
+    n.st.ahead += at.len()
+    if r.last >= n.conf.far { return }
+    let body = std.bytes.Bytes.new()
+    for t in toks { body.push_u32_le(t.to_u32()) }
+    let j = Job.new(ds.wire.AHEAD, c, n.chats[c].epoch, pos, move body)
+    j.nt = toks.len()
+    put(mut n.l[OUT], r, move j, now)
+}
+
+/// Bytes the body of a message must have, or an error.
+priv fn body_size(n: Net, side: u64, h: ds.wire.Head) -> std.Result<u64, str> {
+    let r = n.conf.run
+    let k = h.kind
+    if k == ds.wire.FAIL { return if h.len <= 4096 { .Ok(h.len) } else { .Err("error text of ${h.len} bytes") } }
+    let from_before = side == IN
+    let state = n.l[side].state
+    if state == ds.wire.GREETING {
+        if from_before && k == ds.wire.HELLO { return .Ok(HELLO_FIXED + 8*n.conf.marks.len()) }
+        if !from_before && k == ds.wire.WELCOME { return .Ok(0) }
+        return .Err("message kind $k before the greeting")
+    }
+    if h.chat >= n.conf.chats { return .Err("message kind $k for chat ${h.chat} of ${n.conf.chats}") }
+    let c = h.chat
+    if k == ds.wire.PING { return .Ok(0) }
+    if !from_before { return .Err("message kind $k against the direction of the ring") }
+    if k == ds.wire.READY { return .Ok(16*n.conf.marks.len()) }
+    if k == ds.wire.CANCEL && r.first != 0 {
+        return if h.epoch > n.chats[c].live { .Ok(0) } else { .Err("cancel for epoch ${h.epoch} after ${n.chats[c].live}") }
+    }
+    if k == ds.wire.AHEAD && r.first != 0 && r.first < n.conf.far {
+        if h.nt == 0 || h.nt > ds.layer.MAX_T || h.pos > n.chats[c].known.len() || h.pos + h.nt > r.max_pos { return .Err("announcement of ${h.nt} tokens at position ${h.pos}") }
+        return .Ok(4*h.nt)
+    }
+    if k == ds.wire.BYE { return if h.len % (8*ds.wire.STATS) == 0 && h.len <= 8*ds.wire.STATS*r.layers { .Ok(h.len) } else { .Err("numbers of ${h.len} bytes") } }
+    if k == ds.wire.RESTART { return .Ok(8) }
+    if k == ds.wire.ROLLBACK { return .Ok(0) }
+    let dropped = (h.flags & ds.wire.DROPPED) != 0
+    if k == ds.wire.RESULT && r.first == 0 {
+        if n.chats[c].flying_first == n.chats[c].flying.len() { return .Err("a result nobody asked for") }
+        let want = n.chats[c].flying[n.chats[c].flying_first]
+        if h.nt != want.nt || (h.flags | ds.wire.DROPPED) != (want.flags | ds.wire.DROPPED) { return .Err("result of ${h.nt} tokens with flags ${h.flags}, asked for ${want.nt} with ${want.flags}") }
+        let state = ds.layer.state_bytes(n.conf.heads.hp, h.flags)
+        let full = ds.wire.result_size(h.flags, h.nt, state)
+        // A long step of a prompt tells the states of its last tokens only, as many as the drafter looks back.
+        if h.nt > ds.layer.MAX_T && !dropped && (h.flags & ds.wire.WANT_STATES) != 0 && h.len < full && h.len >= full - (h.nt - 1)*state && (full - h.len) % state == 0 { return .Ok(h.len) }
+        return .Ok(full)
+    }
+    if k == ds.wire.STEP && r.first != 0 {
+        if h.epoch != n.chats[c].epoch { return .Err("step of epoch ${h.epoch}, expected ${n.chats[c].epoch}") }
+        if h.pos != n.chats[c].next_pos { return .Err("step at position ${h.pos}, expected ${n.chats[c].next_pos}") }
+        if h.nt == 0 || h.nt > ds.layer.MAX_T || h.pos + h.nt > r.max_pos { return .Err("step of ${h.nt} tokens at position ${h.pos}") }
+        if (h.flags & ds.layer.WANT_VIEW) != 0 && r.last == r.layers && r.first > ds.layer.VIEW_ROWS {
+            return .Err("asked for states from layer ${ds.layer.VIEW_ROWS} on, but this stage starts at ${r.first}")
+        }
+        if (h.flags & ds.wire.WANT_STATES) != 0 && r.last == r.layers && r.first + ds.layer.TAPS > r.layers {
+            return .Err("asked for states of the last ${ds.layer.TAPS} layers, but this stage starts at ${r.first}")
+        }
+        return .Ok(if dropped { 0 } else { n.conf.into.size(h.pos, h.nt) })
+    }
+    .Err("unexpected message kind $k")
+}
+
+/// Reads every complete message of one link and acts on it.
+priv fn pump(mut n: Net, side: u64, now: u64, jobs: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Process } {
+    let from_before = side == IN
+    let who = SIDES[side]
+    let r = n.conf.run
+    loop {
+        if n.l[side].state != ds.wire.GREETING && n.l[side].state != ds.wire.UP { return }
+        let greeting = n.l[side].state == ds.wire.GREETING
+        let got = n.l[side].fill(false, ds.wire.HEAD, now)
+        let h = ds.wire.Head { kind: 0, flags: 0, first: 0, last: 0, epoch: 0, pos: 0, nt: 0, len: 0, chat: 0, wait: 0 }
+        let bad = ""
+        if got == 1 {
+            match ds.wire.parse(r, n.l[side].h.view_of()) {
+                .Ok(v) => { h = v },
+                .Err(why) => { bad = why },
+            }
+            if bad == "" && h.kind != ds.wire.FAIL {
+                if from_before && h.last % r.layers != r.first { bad = "it runs layers ${h.first}-${h.last}, but this stage starts at ${r.first}" }
+                if !from_before && h.first != r.last % r.layers { bad = "it runs layers ${h.first}-${h.last}, but this stage ends at ${r.last}" }
+            }
+            if bad == "" {
+                match body_size(n, side, h) {
+                    .Ok(want) => { if h.len != want { bad = "message kind ${h.kind} at position ${h.pos} has a body of ${h.len} bytes, expected $want" } },
+                    .Err(why) => { bad = why },
+                }
+            }
+            if n.l[side].begun == 0 { n.l[side].begun = std.perf.now_ns() }
+            if bad == "" { got = n.l[side].fill(true, h.len, now) }
+        }
+        if bad == "" && got == ds.wire.MORE { return }
+        if bad == "" && got != 1 {
+            let part = n.l[side].partial()
+            if from_before && greeting { n.l[side].shut(ds.wire.DOWN); return }       // someone who only knocked
+            if !from_before && greeting && part == 0 { n.l[side].shut(ds.wire.DOWN); return }  // dialled too early: again
+            if !from_before && n.bye_out && n.l[side].idle() { n.l[side].shut(ds.wire.CLOSED); return }
+            bad = if part > 0 { "connection lost in the middle of a message, after $part of ${ds.wire.HEAD + h.len} bytes" }
+                  else { "connection lost before the end of the run" }
+            if !greeting {
+                if n.lost == "" { n.lost = "$who: $bad"; n.lost_at = if from_before { now } else { now + GRACE/4 } }
+                n.l[side].shut(ds.wire.GONE)
+                return
+            }
+            die(mut n, "$who: $bad")
+            return
+        }
+        if bad == "" && !ds.wire.body_ok(n.l[side].h.view_of(), n.l[side].body.view_of()) { bad = "damaged message (body does not match its hash)" }
+        if bad == "" && h.kind == ds.wire.HELLO {
+            let max_pos = std.bytes.load_u64_le(n.l[side].body.view_of(), 0)
+            let keep = std.bytes.load_u64_le(n.l[side].body.view_of(), 8)
+            if max_pos != r.max_pos { bad = "it has --max-pos $max_pos, this side ${r.max_pos}" }
+            else if keep != r.keep { bad = "it has --back ${keep - ds.layer.MAX_T}, this side ${r.keep - ds.layer.MAX_T}" }
+            else if h.chat != n.conf.chats { bad = "it has --chats ${h.chat}, this side ${n.conf.chats}" }
+            else if (h.flags == 1) != n.conf.into.half { bad = "it has another --wire than this side" }
+            else {
+                let body = n.l[side].body.view_of()
+                for i in 0..6 {
+                    if std.bytes.load_u64_le(body,16+8*i) != n.conf.kernels[i] {
+                        let key = if i == 0 { "--dense, --mix or --engram-bits" } else if i == 1 { "--head" } else { "--experts" }
+                        bad = "it has another $key than this side"
+                        break
+                    }
+                }
+                if bad == "" { bad = clash(n.conf.marks, r.layers, body, HELLO_FIXED, 8) }
+            }
+            for t in n.tasks {
+                if bad == "" && t.spark > 0 && t.views && h.first > ds.layer.VIEW_ROWS { bad = "it starts at layer ${h.first}, but the drafter needs layers ${ds.layer.VIEW_ROWS} to ${r.layers - 1} in one stage" }
+                if bad == "" && t.spark > 0 && h.first + ds.layer.TAPS > r.layers { bad = "it starts at layer ${h.first}, but the drafter needs the last ${ds.layer.TAPS} layers in one stage" }
+            }
+        }
+        if bad != "" {
+            if !(from_before && greeting) { die(mut n, "$who: $bad"); return }
+            // Turned away, but the right neighbour may still come.
+            say("${name(r)}: refused a connection: $bad")
+            n.refused = bad.clone()
+            let text: [u8] = "${name(r)} refused the connection: $bad"
+            let body = std.bytes.Bytes.new()
+            body.push_bytes(text)
+            put(mut n.l[side], r, move Job.new(ds.wire.FAIL, 0, 0, 0, move body), now)
+            let _ = n.l[side].flush()
+            n.l[side].shut(ds.wire.DOWN)
+            return
+        }
+        n.l[side].h = std.bytes.Bytes.new()
+        let there = std.perf.now_ns()
+        if is_step(h.flags, h.nt) && (h.kind == ds.wire.STEP || h.kind == ds.wire.RESULT) && (h.flags & ds.wire.DROPPED) == 0 { n.path.receive += there - n.l[side].begun }
+        n.l[side].begun = 0
+        let body = std.mem.replace(mut n.l[side].body, std.bytes.Bytes.new())
+        if h.kind == ds.wire.FAIL {
+            // Passed on as it came, or it would grow at every stage of a long ring.
+            let text = std.text.from_utf8_lossy(body.view_of())
+            end(mut n, "$who: $text", text)
+            return
+        } else if h.kind == ds.wire.HELLO {
+            note(mut n.l[side], r, ds.wire.WELCOME, 0, 0, now)
+            n.l[side].state = ds.wire.UP
+        } else if h.kind == ds.wire.WELCOME {
+            n.l[side].state = ds.wire.UP
+        } else if h.kind == ds.wire.PING {
+        } else if h.kind == ds.wire.AHEAD {
+            ahead(mut n, h.chat, [ds.hop.token(body.view_of(), t) for t in 0..h.nt], h.pos, now)
+        } else if h.kind == ds.wire.RESULT {
+            let dropped = (h.flags & ds.wire.DROPPED) != 0
+            n.round -= std.num.min(n.round, 1u64)
+            result(mut n, h, if dropped { 0 } else { std.bytes.load_u64_le(body.view_of(), 0) },
+                   if dropped { 0 } else { std.bytes.load_u64_le(body.view_of(), 8) }, body.view_of(), now, jobs)
+        } else {
+            let c = h.chat
+            if h.kind == ds.wire.STEP {
+                for t in 0..(if (h.flags & ds.wire.DROPPED) != 0 { 0 } else { h.nt }) {
+                    if ds.hop.token(body.view_of(), t) >= n.conf.vocab { die(mut n, "$who: token outside the vocabulary"); return }
+                }
+                n.chats[c].next_pos = h.pos + h.nt
+                n.chats[c].high = std.num.max(n.chats[c].high, h.pos + h.nt)
+            }
+            let epoch = n.chats[c].epoch
+            if h.kind == ds.wire.ROLLBACK && r.first != 0 {
+                let next = n.chats[c].next_pos
+                let high = n.chats[c].high
+                if h.epoch != epoch + 1 || h.pos > next || high - h.pos > r.keep {
+                    die(mut n, "$who: rollback from $next (highest $high) to ${h.pos}, epoch $epoch to ${h.epoch}, cannot be done")
+                    return
+                }
+                n.chats[c].epoch = h.epoch
+                n.chats[c].next_pos = h.pos
+            }
+            if h.kind == ds.wire.RESTART && r.first != 0 {
+                if h.epoch != epoch + 1 || h.pos != 0 {
+                    die(mut n, "$who: new run at position ${h.pos}, epoch $epoch to ${h.epoch}")
+                    return
+                }
+                n.chats[c].epoch = h.epoch
+                n.chats[c].next_pos = 0
+                n.chats[c].high = 0
+            }
+            if h.kind == ds.wire.RESTART && r.first == 0 && !n.over && !n.chats[c].open {
+                // It came round behind the last result, so every stage is done with the last run.
+                if h.epoch != epoch || n.chats[c].flying_first < n.chats[c].flying.len() { die(mut n, "$who: a new run nobody asked for"); return }
+                n.chats[c].open = true
+                n.chats[c].began = now
+                n.chats[c].score.start = now - n.began
+                n.moved = now
+            }
+            if h.kind == ds.wire.CANCEL {
+                n.chats[c].live = h.epoch
+                if r.last < r.layers { note(mut n.l[OUT], r, ds.wire.CANCEL, c, h.epoch, now) }
+            }
+            if h.kind == ds.wire.BYE {
+                if r.first == 0 { totals(n, body.view_of()) }
+                n.bye_in = true
+                n.l[side].shut(ds.wire.CLOSED)
+            }
+            if h.kind == ds.wire.READY {
+                // Two stages that are not neighbours meet here: what the first knows is in the table.
+                let why = clash(n.conf.marks, r.layers, body.view_of(), 0, 16)
+                if why != "" { die(mut n, "$who: $why"); return }
+                if r.first != 0 { body = merged(n.conf.marks, body.view_of()) }
+            }
+            if h.kind == ds.wire.READY && r.first == 0 {
+                let found: u64 = 0
+                let twice: u64 = 0
+                for i in 0..n.conf.marks.len() {
+                    let count = std.bytes.load_u64_le(body.view_of(), 16*i + 8)
+                    if count > 0 { found += 1 }
+                    if count > 1 { twice += 1 }
+                }
+                say("${name(r)}: samples of $twice of $found tensors agree between two stages or more; the others were seen by one")
+                n.going = true
+                n.stages = h.nt + 1
+                n.began = now
+                n.moved = now
+                for c in 0..n.conf.chats { n.chats[c].open = true; n.chats[c].began = now }
+                if n.conf.serve { ds.serve.tell("ready max_pos=${r.max_pos} chats=${n.conf.chats} vocab=${n.conf.vocab}") }
+            }
+            if r.first != 0 {
+                let nt = if h.kind == ds.wire.READY { h.nt + 1 } else { h.nt }          // READY counts the stages
+                let _ = jobs.send(Job { kind: h.kind, flags: h.flags, chat: h.chat, epoch: h.epoch, pos: h.pos, nt, body: move body, at: there, wait: h.wait })
+            }
+        }
+    }
+}
+
+/// After a connection was lost: the last words of the stage before may come through the open door.
+priv fn hear(mut n: Net, door: i32, now: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Process } {
+    if n.words.fd < 0 && door >= 0 {
+        let fd = take(door)
+        if fd >= 0 { n.words.start(fd, now) }
+    }
+    if n.words.fd >= 0 {
+        let r = n.conf.run
+        let got = n.words.fill(false, ds.wire.HEAD, now)
+        if got == 1 {
+            got = ds.wire.END
+            if ds.wire.parse(r, n.words.h.view_of()) is .Ok(h) {
+                if h.kind == ds.wire.FAIL && h.len <= 4096 && h.last % r.layers == r.first { got = n.words.fill(true, h.len, now) }
+            }
+        }
+        if got == 1 && ds.wire.body_ok(n.words.h.view_of(), n.words.body.view_of()) {
+            let text = std.text.from_utf8_lossy(n.words.body.view_of())
+            die(mut n, "${SIDES[IN]}: connection lost: $text")
+        }
+        if got != ds.wire.MORE { n.words.shut(ds.wire.DOWN) }
+    }
+    if now > n.lost_at + GRACE { let why = n.lost.clone(); die(mut n, why) }
+}
+
+/// The next caller at the door, or -1.
+priv fn take(door: i32) -> i32 needs { std.sys.Net } {
+    let f = std.os.from_raw(door)
+    let fd: i32 = try { std.os.into_raw(move std.sys.Net.accept_nonblocking(f)?) } catch { _ => -1 }
+    let _ = std.os.into_raw(move f)
+    fd
+}
+
+// ---- stage 0: what to run next ----
+
+/// A result came back: the real token after position pos + nt - 1. body: all of it, also the states.
+priv fn result(mut n: Net, h: ds.wire.Head, token: u64, digest: u64, body: [u8], now: u64, jobs: std.sync.Sink<Job>) needs { std.sys.Stdio, std.sys.Net, std.sys.Process } {
+    let i = h.chat
+    let c = std.mem.replace(mut n.chats[i], Chat.new())
+    let why = taken(mut n, mut c, h, token, digest, body, now, jobs)
+    n.chats[i] = move c
+    if why != "" { die(mut n, why) }
+}
+
+/// The same with the chat taken out of n; returns what is wrong.
+priv fn taken(mut n: Net, mut c: Chat, h: ds.wire.Head, token: u64, digest: u64, body: [u8], now: u64, jobs: std.sync.Sink<Job>) -> str needs { std.sys.Stdio } {
+    if c.flying_first == c.flying.len() { return "a result nobody asked for" }
+    let want = c.flying[c.flying_first]
+    if h.epoch != want.epoch || h.pos != want.pos || h.nt != want.nt {
+        return "result of position ${h.pos} epoch ${h.epoch}, expected ${want.pos} epoch ${want.epoch}"
+    }
+    c.flying_first += 1
+    if c.flying_first == c.flying.len() { c.flying = []; c.flying_first = 0 }
+    n.moved = now
+    if n.over { return "" }
+    // The first results of a run bring its prompt, also when it has one token.
+    if is_step(h.flags, h.nt) && h.pos >= c.task.prompt && h.epoch >= c.first_epoch { c.score.back += 1 }
+    if h.epoch != c.epoch {
+        // Given up between two results of one call: the others still wait for the last of them.
+        if n.conf.serve && (h.flags & ds.wire.WANT_ALL) != 0 && (h.flags & ds.wire.DROPPED) == 0 { n.behind = std.bytes.load_u64_le(body, 16*h.nt + 16) }
+        return ""
+    }
+    if (h.flags & ds.wire.DROPPED) != 0 { return "the step at position ${h.pos} was dropped without a rollback" }
+    c.current -= 1
+    let at = h.pos + h.nt           // position of the token that was chosen
+    let given_up = (c.task.cancel > 0 && at >= c.task.cancel) || (n.until > 0 && now >= n.until)
+    if (h.flags & ds.wire.WANT_ALL) == 0 { c.ran = at }
+    if (h.flags & ds.wire.WANT_TOKEN) == 0 {
+        if given_up { last_states(mut n, c, h, h.nt, body); finish(mut n, mut c, h.chat, false, true, now, jobs); return "" }
+        observe(mut n, c, h, 0, body)
+        return ""
+    }
+    if c.task.check > 0 { return checked(mut n, mut c, h, body, want.at, now, jobs) }
+    if token >= n.conf.vocab { return "token outside the vocabulary" }
+    if c.score.made.len() == 0 { c.score.prompt_ns = now - c.began; c.began = now }
+    if h.nt == 1 && c.score.made.len() > 0 { c.score.trips += 1; c.score.trip_ns += now - want.at; c.score.wait_us += h.wait }
+    c.score.made.push(token)
+    c.score.digests.push(digest)
+    c.score.gen_ns = now - c.began
+    if c.score.made.len() == 1 { writes(mut n, h.chat, now) }
+    if n.conf.serve { ds.serve.tokens(c.task.label, [token]) }
+    let stopped = false
+    for s in c.task.stop { if s == token { stopped = true } }
+    if stopped || given_up || c.score.made.len() == c.task.steps {
+        last_states(mut n, c, h, h.nt, body)
+        finish(mut n, mut c, h.chat, stopped, given_up && !stopped, now, jobs)
+        return ""
+    }
+    c.good = at + 1
+    observe(mut n, c, h, token, body)
+    if c.task.toks.len() > at {
+        let source = c.from[at - c.task.prompt]
+        if c.task.toks[at] == token { c.score.hits[source] += 1; return "" }
+        // The guess was wrong, and so is everything that followed it.
+        c.task.toks.truncate(at)
+        c.from.truncate(at - c.task.prompt)
+        c.plan = []
+        c.task.lookup.broken()
+        c.sent = at
+        c.score.misses[source] += 1
+        turn_back(mut n, mut c, h.chat, ds.wire.ROLLBACK, at, std.bytes.Bytes.new(), now, jobs)
+    }
+    c.task.toks.push(token)
+    c.from.push(REAL)
+    follow(mut c, token)
+    ""
+}
+
+/// Chat i has its first token. With --window the time begins once all chats have.
+priv fn writes(mut n: Net, i: u64, now: u64) needs { std.sys.Stdio } {
+    if n.conf.window == 0 || n.until > 0 { return }
+    // This chat is out of n. A place without a run has made nothing.
+    let writing: u64 = 1
+    for j in 0..n.chats.len() { if j != i && n.chats[j].number > 0 && n.chats[j].score.made.len() > 0 { writing += 1 } }
+    if writing == n.conf.chats { n.until = now + n.conf.window; say("all $writing chats generate, ${(now - n.began)/MS} ms after the start") }
+}
+
+// With --check a chat has one step at a time: its last real token and the guesses behind it. Once the result
+// is there, the states of the tokens that turned out real go to the drafter, and the step waits for its draft,
+// unless the lookup has a match. The next step begins behind the last right guess, so it overwrites what the wrong ones
+// left (layer.blood, Shared.new) and no ROLLBACK is needed. Checks of several chats go together: none is sent
+// while another waits for its draft or for a result of the same call.
+
+/// The result of such a step, or of the last one of a prompt, which has no guesses. Returns what is wrong.
+priv fn checked(mut n: Net, mut c: Chat, h: ds.wire.Head, body: [u8], sent: u64, now: u64, jobs: std.sync.Sink<Job>) -> str needs { std.sys.Stdio } {
+    let all = (h.flags & ds.wire.WANT_ALL) != 0
+    let given = if all { h.nt } else { 1 }          // tokens it brings, for the last positions of the step
+    let first = h.pos + h.nt - given
+    if all {
+        let ns = std.bytes.load_u64_le(body, 16*given)
+        n.behind = std.bytes.load_u64_le(body, 16*given + 16)
+        if n.behind == 0 { n.pace.add(std.bytes.load_u64_le(body, 16*given + 8), ns) }
+        c.score.trips += 1
+        c.score.trip_ns += now - sent
+        c.score.wait_us += h.wait
+    }
+    let right: u64 = 0
+    while right + 1 < given && std.bytes.load_u64_le(body, 16*right) == c.task.toks[first + right + 1] { right += 1 }
+    let source = if given > 1 { c.from[first + 1 - c.task.prompt] } else { REAL }
+    let fresh: Vec<u64> = []
+    for k in 0..(right + 1) {
+        let token = std.bytes.load_u64_le(body, 16*k)
+        let at = first + k + 1
+        if token >= n.conf.vocab { return "token outside the vocabulary" }
+        if c.score.made.len() == 0 { c.score.prompt_ns = now - c.began; c.began = now }
+        c.score.made.push(token)
+        c.score.digests.push(std.bytes.load_u64_le(body, 16*k + 8))
+        c.score.gen_ns = now - c.began
+        if c.score.made.len() == 1 { writes(mut n, h.chat, now) }
+        let stopped = false
+        for s in c.task.stop { if s == token { stopped = true } }
+        let given_up = (c.task.cancel > 0 && at >= c.task.cancel) || (n.until > 0 && now >= n.until && k == right)
+        c.ran = at
+        fresh.push(token)
+        if stopped || given_up || c.score.made.len() == c.task.steps {
+            if n.conf.serve { ds.serve.tokens(c.task.label, fresh) }
+            last_states(mut n, c, h, at - h.pos, body)
+            finish(mut n, mut c, h.chat, stopped, given_up && !stopped, now, jobs)
+            return ""
+        }
+        if k < right { c.score.hits[source] += 1 }
+        c.good = at + 1
+    }
+    if n.conf.serve { ds.serve.tokens(c.task.label, fresh) }
+    let at = first + right + 1
+    let missed = right + 1 < given
+    if missed {
+        c.score.misses[source] += 1
+        c.task.lookup.broken()
+        c.task.toks.truncate(at)
+        c.from.truncate(at - c.task.prompt)
+    }
+    if source == SPARK { c.trust.spark(right, c.hoped) }
+    if source == LOOKUP { c.trust.lookup(right, missed) }
+    let token = std.bytes.load_u64_le(body, 16*right)
+    c.task.toks.push(token)
+    c.from.push(REAL)
+    c.sent = at
+    prepare(mut n, mut c)
+    // Only states of real tokens: those before the step's last real token count too, as in a prompt.
+    if (h.flags & ds.wire.WANT_STATES) != 0 {
+        let front = ds.wire.result_front(h.flags, h.nt)
+        let state = ds.layer.state_bytes(n.conf.heads.hp, h.flags)
+        // Only a long step of a prompt, which has no guesses, brings fewer states than tokens: the last ones.
+        let from = h.pos + h.nt - (body.len() - front)/state
+        let nt = at - from
+        let job = u64s(token, if c.waiting { std.num.min(c.task.spark, room(c)) } else { 0u64 })
+        job.push_bytes(body[front..(front + nt*state)])
+        let j = Job.new(DRAFT, h.chat, c.epoch, from, move job)
+        if n.conf.chats > 1 { j.flags = c.number.to_u32() }
+        j.nt = nt
+        n.drafts.push(move j)
+    }
+    ""
+}
+
+/// How many guesses fit behind the last real token: the last token of a run is not run.
+priv fn room(c: Chat) -> u64 { std.num.min(c.task.check, c.task.prompt + c.task.steps - 2 - c.sent) }
+
+/// Finds guesses for the next step, or has it wait for a draft.
+priv fn prepare(mut n: Net, mut c: Chat) {
+    c.plan = []
+    c.waiting = false
+    let most = room(c)
+    if most == 0 { return }
+    let k = c.sent + 1 - c.task.prompt
+    while k < c.task.guess.len() && c.plan.len() < most { c.plan.push(c.task.guess[k]); k += 1 }
+    if c.plan.len() > 0 { c.source = SCRIPT; return }
+    loop {
+        if c.plan.len() == most { break }
+        if c.task.lookup.next(c.task.toks, c.good) is .Some(t) { c.task.toks.push(t); c.plan.push(t) } else { break }
+    }
+    if c.plan.len() > 0 {
+        c.task.toks.truncate(c.good)
+        c.source = LOOKUP
+        if !c.task.all {
+            let (count, _) = n.pace.best(c.trust.of_lookup(c.plan.len()), writing(n), false)
+            c.task.lookup.made -= c.plan.len() - count
+            c.plan.truncate(count)
+        }
+        if c.plan.len() > 0 { return }
+        c.trust.passed()
+    }
+    c.waiting = c.task.spark > 0 && (c.task.all || c.trust.drafts())
+}
+
+/// Chats that generate, with the one that is being looked at, which is out of n.
+priv fn writing(n: Net) -> u64 {
+    let out: u64 = 1
+    for c in n.chats { if c.number > 0 && c.sent >= c.task.prompt { out += 1 } }
+    out
+}
+
+/// The draft a step waited for is there.
+priv fn drafted_check(mut n: Net, i: u64, epoch: u64, d: [u8]) {
+    let c = std.mem.replace(mut n.chats[i], Chat.new())
+    if epoch == c.epoch && c.number > 0 {
+        let ns = std.bytes.load_u64_le(d, 8) - std.bytes.load_u64_le(d, 0)
+        let count = (d.len() - DRAFT_HEADER)/12
+        if count > 0 {
+            c.score.drafts += 1
+            c.score.draft_ns += ns
+            n.pace.drafted(ns, std.bytes.load_u64_le(d, 16), std.bytes.load_u64_le(d, 24))
+        } else { c.score.observes += 1; c.score.observe_ns += ns }
+        if c.waiting && count > 0 {
+            let plan: Vec<u64> = []
+            let sure: Vec<f64> = []
+            for k in 0..count {
+                let token = std.bytes.load_u64_le(d, DRAFT_HEADER + 12*k)
+                let v = std.f32.from_bits(std.bytes.load_u32_le(d, DRAFT_HEADER + 8 + 12*k))
+                if token >= n.conf.vocab || !(v >= c.task.least) { break }
+                plan.push(token)
+                sure.push(v.to_f64())
+            }
+            let (best, worth) = n.pace.best(c.trust.of_spark(sure), writing(n), true)
+            c.trust.gave(worth)
+            if !c.task.all { plan.truncate(best) }
+            c.hoped = 0.0
+            let each = 1.0
+            for k in 0..plan.len() { each *= sure[k]; c.hoped += each }
+            if n.conf.serve && c.task.digest {
+                for t in plan { c.score.draft_hash = std.hash.xxh64(u64s(plan.len(), t).view_of(), c.score.draft_hash) }
+            }
+            c.score.sparks += plan.len()
+            c.plan = plan
+            c.source = SPARK
+        }
+        if count > 0 { c.waiting = false }
+    }
+    n.chats[i] = move c
+}
+
+/// Sends the next step of every chat with --check, once all of them are ready.
+priv fn check_all(mut n: Net, now: u64, jobs: std.sync.Sink<Job>, urgent: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Fs } {
+    if n.behind > 0 { return }
+    let ready: Vec<u64> = []
+    for i in 0..n.chats.len() {
+        if n.chats[i].number > 0 && n.chats[i].waiting { return }
+        if offer(n, n.chats[i]) == CHECK { ready.push(i) }
+    }
+    for k in 0..ready.len() {
+        let i = ready[k]
+        let plan = std.mem.replace(mut n.chats[i].plan, [])
+        let source = n.chats[i].source
+        for t in plan { n.chats[i].task.toks.push(t); n.chats[i].from.push(source) }
+        if plan.len() > 0 { n.chats[i].score.checks += 1; n.chats[i].score.checked += plan.len() }
+        send(mut n, i, 1 + plan.len(), if k + 1 < ready.len() { MORE } else { 0u32 }, now, jobs, urgent)
+    }
+}
+
+/// The run in place i is over: the next one takes the place, if there is one.
+priv fn finish(mut n: Net, mut c: Chat, i: u64, stopped: bool, given_up: bool, now: u64, jobs: std.sync.Sink<Job>) needs { std.sys.Stdio } {
+    if n.conf.serve { done(c, i, stopped, given_up) } else { print(c.task, c.score, i, stopped, given_up, now - n.began) }
+    if c.task.check > 0 {
+        let (always, each) = n.pace.line()
+        say("checks: ${c.score.checks} passes with ${c.score.checked} guesses; a pass takes ${always.to_u64()} us and ${each.to_u64()} us per token, a draft ${n.pace.draft.to_u64()} us + ${n.pace.state.to_u64()} us per new state")
+    }
+    n.ended = now
+    n.runs += 1
+    n.prompts += c.task.prompt
+    n.tokens += c.score.made.len()
+    n.later += std.num.max(c.score.made.len(), 1u64) - 1
+    n.sum.back += c.score.back
+    n.sum.trips += c.score.trips
+    n.sum.trip_ns += c.score.trip_ns
+    n.sum.prompt_ns += c.score.prompt_ns
+    n.sum.gen_ns += c.score.gen_ns
+    let number = std.bytes.Bytes.new()
+    number.push_u64_le(c.number)
+    if n.conf.serve {
+        // What is run of the text, for the next run; its states go to the drafter before the RESTART.
+        c.past.toks = c.task.toks[0..c.ran].to_vec()
+        c.cuts = []
+        c.keeps = []
+        let drafts = std.mem.replace(mut n.drafts, [])
+        for d in move drafts { let _ = jobs.send(move d) }
+    }
+    turn_back(mut n, mut c, i, ds.wire.RESTART, 0, move number, now, jobs)
+    c.number = 0
+    if n.conf.serve { c.waiting = false; return }
+    if n.turn < n.tasks.len() {
+        c.begin(n.tasks[n.turn], n.turn + 1, now)
+        c.score.start = now - n.began
+        n.turn += 1
+        // A lone chat waits until the ring is empty, so that no run shares it with the rest of the last.
+        if n.conf.chats == 1 { c.open = false }
+    }
+    if n.runs == n.tasks.len() {
+        n.over = true
+        let _ = jobs.send(move Job.new(ds.wire.BYE, 0, 0, 0, std.bytes.Bytes.new()))
+    }
+}
+
+/// The states of real tokens go to the drafter, and with the last of them the token chosen from it.
+/// Behind the steps: drive sends what is ready first.
+priv fn observe(mut n: Net, c: Chat, h: ds.wire.Head, token: u64, body: [u8]) {
+    if (h.flags & ds.wire.WANT_STATES) == 0 { return }
+    let at = h.pos + h.nt
+    let left = c.task.prompt + c.task.steps - 1 - std.num.min(at + 1, c.task.prompt + c.task.steps - 1)     // the last token is not run
+    let job = u64s(token, if (h.flags & ds.wire.WANT_TOKEN) != 0 { std.num.min(c.task.spark, left) } else { 0u64 })
+    job.push_bytes(body[16..body.len()])
+    // A long step of a prompt has states of its last tokens only.
+    let told = std.num.min(h.nt, (body.len() - 16)/ds.layer.state_bytes(n.conf.heads.hp, h.flags))
+    let j = Job.new(DRAFT, h.chat, c.epoch, at - told, move job)
+    if n.conf.chats > 1 { j.flags = c.number.to_u32() }
+    j.nt = told
+    n.drafts.push(move j)
+}
+
+/// With --serve: the states of the last tokens of a run, for the runs that follow. nt: how many of the result's tokens are real.
+priv fn last_states(mut n: Net, c: Chat, h: ds.wire.Head, nt: u64, body: [u8]) {
+    if !n.conf.serve || (h.flags & ds.wire.WANT_STATES) == 0 { return }
+    let front = ds.wire.result_front(h.flags, h.nt)
+    let job = u64s(0, 0)
+    // Even the first token may finish a run. A long prompt result holds
+    // just the last window, while a checked step may end partway through.
+    let width = ds.layer.state_bytes(n.conf.heads.hp, h.flags)
+    let skipped = h.nt - (body.len() - front)/width
+    let told = nt - skipped
+    job.push_bytes(body[front..(front + told*width)])
+    let j = Job.new(DRAFT, h.chat, c.epoch, h.pos + skipped, move job)
+    j.nt = told
+    n.drafts.push(move j)
+}
+
+// With --serve.
+
+/// The last line of a run.
+priv fn done(c: Chat, i: u64, stopped: bool, given_up: bool) needs { std.sys.Stdio } {
+    let s = c.score
+    let made = s.made.len()
+    let l = c.task.lookup
+    let rate = if s.gen_ns < 1000 || made == 0 { 0 } else { 1000000000*(made - 1)/(s.gen_ns/1000) }
+    let why = if stopped { "stop" } else if given_up { "cancelled" } else { "length" }
+    ds.serve.tell("done id=${c.task.label} reason=$why prompt=${c.task.prompt} reused=${c.reused} tokens=$made prompt_us=${s.prompt_ns/1000} gen_us=${s.gen_ns/1000} hits=${total(s.hits)} rollbacks=${total(s.misses)} guessed=${l.made} unmatched=${l.none} lookup_hits=${s.hits[LOOKUP]} lookup_misses=${s.misses[LOOKUP]} spark_guessed=${s.sparks} spark_hits=${s.hits[SPARK]} spark_misses=${s.misses[SPARK]} trip_us=${spread(s.trip_ns, s.trips)/1000} drafts=${s.drafts} draft_us=${spread(s.draft_ns, s.drafts)/1000} chat=$i checks=${s.checks} checked=${s.checked} tokens_per_s_x1000=$rate seed=${c.dice.seed} draft_hash=${s.draft_hash}")
+}
+
+/// Acts on a line from standard input.
+priv fn act(mut n: Net, move a: ds.serve.Ask, now: u64, jobs: std.sync.Sink<Job>, front: ds.store.Front) needs { std.sys.Stdio } {
+    if n.over { return }
+    if a.kind == ds.serve.QUIT {
+        for i in 0..n.chats.len() { if n.chats[i].number > 0 { give_up(mut n, i, true, now, jobs, front) } }
+        n.ended = now
+        n.over = true
+        let _ = jobs.send(move Job.new(ds.wire.BYE, 0, 0, 0, std.bytes.Bytes.new()))
+        return
+    }
+    if a.kind == ds.serve.BAD { ds.serve.refuse(a.id, a.why); return }
+    let at = n.chats.len()
+    for i in 0..n.chats.len() { if n.chats[i].number > 0 && n.chats[i].task.label == a.id { at = i } }
+    if a.kind == ds.serve.CANCEL {
+        if at == n.chats.len() { ds.serve.refuse(a.id, "no such run"); return }
+        give_up(mut n, at, false, now, jobs, front)
+        return
+    }
+    if at < n.chats.len() { ds.serve.refuse(a.id, "a run with this id is in chat $at"); return }
+    let i = a.chat
+    if i >= n.chats.len() { ds.serve.refuse(a.id, "chat $i of ${n.chats.len()}"); return }
+    if n.chats[i].number > 0 { ds.serve.refuse(a.id, "chat $i is busy with run ${n.chats[i].task.label}"); return }
+    let args = n.conf.args.clone()
+    let own = false                 // the line itself asks for the lookup
+    for word in a.args { if word == "--lookup" { own = true }; args.push(word.clone()) }
+    if n.conf.chats > 1 && !own && num(args, "--check", 0) == 0 { args.push("--lookup"); args.push("0") }
+    match Task.with(args, a.id, a.toks, n.conf.vocab, n.conf.run.max_pos) {
+        .Err(why) => { ds.serve.refuse(a.id, why) },
+        .Ok(t) => {
+            if t.check > n.conf.most[0] { ds.serve.refuse(a.id, "--check is at most that of the command line, ${n.conf.most[0]}"); return }
+            if t.spark > n.conf.most[1] { ds.serve.refuse(a.id, "--spark is at most that of the command line, ${n.conf.most[1]}"); return }
+            let c = std.mem.replace(mut n.chats[i], Chat.new())
+            c.named = list(opt(a.args, "--save", ""))
+            begin(mut n, mut c, i, t, a.dice, now, jobs, front)
+            n.chats[i] = move c
+        },
+    }
+}
+
+/// last: the process ends.
+priv fn give_up(mut n: Net, i: u64, last: bool, now: u64, jobs: std.sync.Sink<Job>, front: ds.store.Front) needs { std.sys.Stdio } {
+    if n.chats[i].loading > 0 {
+        // The place is free only when nobody writes rows there any more: see arrived.
+        front.desk.stop(i, true)
+        n.chats[i].loading = 2
+        if !last { return }
+    }
+    let c = std.mem.replace(mut n.chats[i], Chat.new())
+    if c.loading > 0 { let own = c.own; resume(mut n, mut c, i, own[0], own[1], ds.serve.NONE, now, jobs, front) }
+    finish(mut n, mut c, i, false, true, now, jobs)
+    n.chats[i] = move c
+}
+
+/// Puts a run in place i, behind what it shares with the last one there.
+priv fn begin(mut n: Net, mut c: Chat, i: u64, t: Task, dice: ds.serve.Dice, now: u64, jobs: std.sync.Sink<Job>, front: ds.store.Front) needs { std.sys.Stdio } {
+    n.turn += 1
+    c.begin(t, n.turn, now)
+    c.score.start = now - n.began
+    c.dice = dice
+    if !dice.seeded { c.dice.seed = std.hash.xxh64(u64s(now, n.turn).view_of(), i) }
+    let keep = n.conf.run.keep
+    let (from, copy) = c.past.begin(c.task.toks, keep)
+    if !front.on { resume(mut n, mut c, i, from, copy, ds.serve.NONE, now, jobs, front); return }
+    // Rows from here on may be written again. Saves that still read some are given up.
+    if c.kept > from { c.count = front.desk.raise(i); c.kept = 0 }
+    let best = from
+    let slot = copy
+    let source = ds.serve.NONE
+    let high: u64 = 0
+    for k in 0..n.chats.len() {
+        if k == i { continue }
+        let o = n.chats[k]
+        let shared = ds.store.common(if o.number > 0 { o.task.toks[0..o.task.prompt] } else { o.past.toks.view_of() }, c.task.toks[0..(c.task.prompt - 1)])
+        for p in o.past.copies {
+            let q = std.num.min(shared, p.good)
+            if p.ready && p.high - q <= keep && q > best && q >= from + ds.store.GAIN { best = q; slot = p.slot; source = k; high = p.high }
+        }
+    }
+    if front.desk.find(c.task.toks, keep) >= best + ds.store.GAIN {
+        c.loading = 1
+        c.own = [from, copy]
+        front.desk.stop(i, false)
+        let _ = jobs.send(move Job.new(FENCE, i, c.epoch, 0, std.bytes.Bytes.new()))
+        return
+    }
+    if source != ds.serve.NONE {
+        c.past.high = high
+        let kit = ds.store.Kit.none()
+        kit.toks = c.task.toks[0..best].to_vec()
+        front.desk.put(i, move kit)
+    }
+    resume(mut n, mut c, i, best, slot, source, now, jobs, front)
+}
+
+/// The run in place i goes on at `from`; the rest as in the body of RESUME.
+priv fn resume(mut n: Net, mut c: Chat, i: u64, from: u64, copy: u64, source: u64, now: u64, jobs: std.sync.Sink<Job>, front: ds.store.Front) needs { std.sys.Stdio } {
+    c.loading = 0
+    c.sent = from
+    c.ran = from
+    c.reused = from
+    c.cuts = ds.serve.cuts_of(from, c.task.prompt, n.conf.copies)
+    if front.on { c.keeps = ds.store.plan(from, c.task.prompt, front.desk.stored(c.task.toks[0..c.task.prompt]), c.named, front.least, front.every) }
+    c.known = c.task.toks[0..from].to_vec()
+    let body = u64s(copy, c.dice.temp.to_bits())
+    for v in [c.dice.top_p.to_bits(), c.dice.seed, source, c.past.same] { body.push_u64_le(v) }
+    let _ = jobs.send(move Job.new(RESUME, i, c.epoch, from, move body))
+    n.moved = std.num.max(n.moved, now)
+    ds.serve.tell("start id=${c.task.label} chat=$i prompt=${c.task.prompt} reused=$from${if source == SHELF { " source=store" } else if source != ds.serve.NONE { " source=chat" } else { "" }}")
+}
+
+/// ds.store has loaded what the run of a chat begins with, or found nothing.
+priv fn arrived(mut n: Net, a: ds.store.Loaded, now: u64, jobs: std.sync.Sink<Job>, front: ds.store.Front) needs { std.sys.Stdio } {
+    if n.over || n.chats[a.chat].number != a.run || n.chats[a.chat].loading == 0 { return }
+    let c = std.mem.replace(mut n.chats[a.chat], Chat.new())
+    let stopped = c.loading == 2
+    if a.q > 0 { c.past.high = a.high; resume(mut n, mut c, a.chat, a.q, ds.serve.NONE, SHELF, now, jobs, front) }
+    else { let own = c.own; resume(mut n, mut c, a.chat, own[0], own[1], ds.serve.NONE, now, jobs, front) }
+    n.chats[a.chat] = move c
+    if stopped { give_up(mut n, a.chat, false, now, jobs, front) }
+}
+
+/// How many tokens are left of the prompt, or up to the next copy of the rings or place to be saved.
+priv fn stretch(c: Chat) -> u64 { std.num.min(if c.cuts.len() > 0 { c.cuts[0] } else { c.task.prompt }, if c.keeps.len() > 0 { c.keeps[0][0] } else { c.task.prompt }) - c.sent }
+
+/// A token was added that is not from the plan: the rest of the plan holds only if it said the same.
+priv fn follow(mut c: Chat, token: u64) {
+    if c.plan.len() == 0 { return }
+    c.plan = if c.plan[0] == token { c.plan[1..c.plan.len()].to_vec() } else { [] }
+}
+
+/// The drafter is done with the states before position pos, and guessed what follows the token there.
+priv fn drafted(mut c: Chat, vocab: u64, epoch: u64, pos: u64, cut: bool, d: [u8]) {
+    if epoch < c.first_epoch { return }
+    let began = std.bytes.load_u64_le(d, 0)
+    let ended = std.bytes.load_u64_le(d, 8)
+    let count = (d.len() - DRAFT_HEADER)/12
+    if cut { c.score.cut += 1 }
+    else if count > 0 { c.score.drafts += 1; c.score.draft_ns += ended - began }
+    else { c.score.observes += 1; c.score.observe_ns += ended - began }
+    if c.fresh > began && c.fresh < ended { c.score.late_ns += ended - c.fresh }
+    let plan: Vec<u64> = []
+    let past = false                // all that is known or on its way agrees with the draft
+    for k in 0..count {
+        let token = std.bytes.load_u64_le(d, DRAFT_HEADER + 12*k)
+        let sure = std.f32.from_bits(std.bytes.load_u32_le(d, DRAFT_HEADER + 8 + 12*k))
+        // Written so that a confidence that is no number ends the draft too.
+        if token >= vocab || !(sure >= c.task.least) { break }
+        let at = pos + 1 + k
+        if at < c.task.toks.len() { if c.task.toks[at] != token { return } }
+        else { past = true; plan.push(token) }
+    }
+    if past { c.plan = plan }
+}
+
+/// Begins the chat's next epoch at pos. Steps that are on their way need not be computed any more.
+priv fn turn_back(mut n: Net, mut c: Chat, i: u64, kind: u32, pos: u64, move body: std.bytes.Bytes, now: u64, jobs: std.sync.Sink<Job>) {
+    c.epoch += 1
+    c.live = c.epoch
+    c.current = 0
+    let _ = jobs.send(move Job.new(ds.wire.CANCEL, i, c.epoch, 0, std.bytes.Bytes.new()))
+    let _ = jobs.send(move Job.new(kind, i, c.epoch, pos, move body))
+    if n.conf.run.last < n.conf.run.layers { note(mut n.l[OUT], n.conf.run, ds.wire.CANCEL, i, c.epoch, now) }
+}
+
+priv fn numbers(mut out: std.bytes.Bytes, name: str, values: [u64]) {
+    let word: [u8] = name
+    out.push_bytes(word)
+    for v in values {
+        let next: [u8] = " $v"
+        out.push_bytes(next)
+    }
+    out.push_byte(10)
+}
+
+/// The result of a run, all in one write.
+priv fn print(t: Task, s: Score, chat: u64, stopped: bool, given_up: bool, now: u64) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    if t.label != "" {
+        let first: [u8] = "run: ${t.label}\n"
+        out.push_bytes(first)
+    }
+    numbers(mut out, "prompt:", t.toks[0..t.prompt])
+    numbers(mut out, "tokens:", s.made)
+    if t.digest { numbers(mut out, "values:", s.digests) }
+    let made = s.made.len()
+    let l = t.lookup
+    let hits = total(s.hits)
+    let misses = total(s.misses)
+    let trip = spread(s.trip_ns, s.trips)
+    let later = std.num.max(made, 1u64) - 1
+    let rate = if s.gen_ns < 1000 { 0 } else { 1000000000*later/(s.gen_ns/1000) }
+    let per = spread(1000*later, s.back)
+    if t.label != "" {
+        let last: [u8] = "report: prompt_tokens=${t.prompt} prompt_us=${s.prompt_ns/1000} tokens=$made gen_us=${s.gen_ns/1000} hits=$hits rollbacks=$misses guessed=${l.made} unmatched=${l.none} stopped=${if stopped { 1u64 } else { 0u64 }} lookup_hits=${s.hits[LOOKUP]} lookup_misses=${s.misses[LOOKUP]} spark_guessed=${s.sparks} spark_hits=${s.hits[SPARK]} spark_misses=${s.misses[SPARK]} trip_us=${trip/1000} drafts=${s.drafts} draft_us=${spread(s.draft_ns, s.drafts)/1000} observe_us=${spread(s.observe_ns, s.observes)/1000} late_us=${s.late_ns/1000} drafts_cut=${s.cut} chat=$chat cancelled=${if given_up { 1u64 } else { 0u64 }} start_us=${s.start/1000} end_us=${now/1000} queue_us=${spread(s.wait_us, s.trips)} tokens_per_s_x1000=$rate tokens_per_trip_x1000=$per${if t.check > 0 { " checks=${s.checks} checked=${s.checked}" } else { "" }}\n"
+        out.push_bytes(last)
+    }
+    std.sys.Stdio.write_out(std.text.from_utf8_lossy(out.view_of())) ?? ()
+    let who = if t.label != "" { "run ${t.label}: " } else { "" }
+    say("${who}prompt ${t.prompt} tokens in ${s.prompt_ns/MS} ms, then $later tokens in ${s.gen_ns/MS} ms; $hits guesses right, $misses rollbacks")
+    // Every rollback is a miss; the other guesses were behind one, or behind the end of the run.
+    if l.most > 0 { say("${who}lookup: ${l.made} tokens guessed: ${s.hits[LOOKUP]} hits, ${s.misses[LOOKUP]} misses, ${l.made - s.hits[LOOKUP] - s.misses[LOOKUP]} behind a miss; $misses rollbacks; ${l.none} times no match") }
+    if t.spark > 0 { say("${who}drafter: ${s.sparks} tokens guessed: ${s.hits[SPARK]} hits, ${s.misses[SPARK]} misses, ${s.sparks - s.hits[SPARK] - s.misses[SPARK]} behind a miss; $per/1000 tokens per step that came back, trip ${trip/1000} us; ${s.drafts} drafts of ${spread(s.draft_ns, s.drafts)/1000} us, ${s.cut} given up; real tokens waited ${s.late_ns/1000} us for drafts") }
+}
+
+/// All runs are over and BYE has been at every stage: what each of them did, then everything together.
+priv fn totals(n: Net, d: [u8]) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    for s in 0..(d.len()/(8*ds.wire.STATS)) {
+        let v = [std.bytes.load_u64_le(d, 8*(s*ds.wire.STATS + k)) for k in 0..ds.wire.STATS]
+        let line: [u8] = "stage: layers=${v[0]}-${v[1]} calls=${v[2]} steps=${v[3]} prompt_tokens=${v[4]} dropped=${v[5]} wall_us=${v[6]/1000} busy_us=${v[7]/1000} busy_x1000=${spread(1000*v[7], v[6])} call_us=${spread(v[8], v[13])/1000} step_us=${spread(v[8], v[3])/1000} queue_us=${spread(v[9], v[14])/1000} queue_max_us=${v[10]/1000} queue_len_x1000=${spread(1000*v[9], v[6])} gap_us=${spread(v[11], v[12])/1000} gaps=${v[12]} idle_us=${(v[6] - std.num.min(v[6], v[7] + v[11]))/1000}\n"
+        out.push_bytes(line)
+    }
+    let all: u64 = 0
+    let parts: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    for s in 0..(d.len()/(8*ds.wire.STATS)) {
+        let v = [std.bytes.load_u64_le(d, 8*(s*ds.wire.STATS + k)) for k in 0..ds.wire.STATS]
+        let steps = v[15]
+        // In the order a step meets them: receive, queue, prepare, call, pack, hand, send.
+        let us = [spread(v[k], steps)/1000 for k in [20u64, 16, 17, 18, 19, 21, 22]]
+        for k in 0..7 { parts[k] += us[k]; all += us[k] }
+        let line: [u8] = "time: layers=${v[0]}-${v[1]} steps=$steps receive_us=${us[0]} queue_us=${us[1]} prepare_us=${us[2]} call_us=${us[3]} pack_us=${us[4]} hand_us=${us[5]} send_us=${us[6]} net_late_us=${spread(v[24], v[25])/1000} net_turns=${v[25]} net_x1000=${spread(1000*v[23], v[26])}\n"
+        out.push_bytes(line)
+    }
+    let trip = spread(n.sum.trip_ns, n.sum.trips)/1000
+    let places = n.conf.chats*(n.ended - n.began)
+    let prompts = spread(1000*n.sum.prompt_ns, places)
+    let writing = spread(1000*n.sum.gen_ns, places)
+    let round: [u8] = "round: trips=${n.sum.trips} trip_us=$trip receive_us=${parts[0]} queue_us=${parts[1]} prepare_us=${parts[2]} call_us=${parts[3]} pack_us=${parts[4]} hand_us=${parts[5]} send_us=${parts[6]} rest_us=${trip - std.num.min(trip, all)} known_x1000=${spread(1000*all, trip)} prompt_x1000=$prompts writing_x1000=$writing empty_x1000=${1000 - std.num.min(1000u64, prompts + writing)}\n"
+    out.push_bytes(round)
+    let wall = (n.ended - n.began)/1000
+    let line: [u8] = "total: runs=${n.runs} chats=${n.conf.chats} prompt_tokens=${n.prompts} tokens=${n.tokens} wall_us=$wall tokens_per_s_x1000=${spread(1000000000*n.tokens, wall)} steps=${n.sum.back} tokens_per_trip_x1000=${spread(1000*n.later, n.sum.back)}\n"
+    out.push_bytes(line)
+    let text = std.text.from_utf8_lossy(out.view_of())
+    if !n.conf.serve && n.tasks[0].label != "" { std.sys.Stdio.write_out(text) ?? () } else { std.sys.Stdio.eprintln(text) }
+}
+
+// What a chat could send next.
+priv const NOTHING: u64 = 0
+priv const PROMPT: u64 = 1
+priv const KNOWN: u64 = 2
+priv const GUESS: u64 = 3
+priv const CHECK: u64 = 4       // the last real token and guesses, in one step
+
+priv fn offer(n: Net, c: Chat) -> u64 {
+    if c.number == 0 || !c.open || c.loading > 0 || c.sent + 1 >= c.task.prompt + c.task.steps { return NOTHING }        // the last token is not run
+    if c.sent < c.task.prompt {
+        let most = if n.conf.chats > 1 { std.num.max(c.task.flight, n.stages) } else { c.task.flight }
+        return if c.current < most { PROMPT } else { NOTHING }
+    }
+    if c.task.check > 0 { return if c.current == 0 && !c.waiting { CHECK } else { NOTHING } }
+    if c.current >= c.task.flight { return NOTHING }
+    if c.sent < c.task.toks.len() { return KNOWN }
+    if c.sent + 1 - c.good > n.conf.run.keep { NOTHING } else { GUESS }
+}
+
+/// Sends steps while there is room: known tokens of all chats, then prompts in batches, then guesses.
+priv fn drive(mut n: Net, now: u64, jobs: std.sync.Sink<Job>, urgent: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Fs } {
+    if !n.going || n.over { return }
+    let count = n.conf.chats
+    loop {
+        if n.conf.checks { check_all(mut n, now, jobs, urgent) }
+        let writing: u64 = 0            // chats that generate
+        let flying: u64 = 0
+        for i in 0..count {
+            while offer(n, n.chats[i]) == KNOWN { send(mut n, i, 1, 0, now, jobs, urgent) }
+            if n.chats[i].number > 0 && n.chats[i].sent >= n.chats[i].task.prompt { writing += 1 }
+            flying += n.chats[i].current
+        }
+        // Prompts in turn. With several chats a step of a prompt goes to the lanes only when no other waits there, so
+        // that the next known token has at most one in front of it.
+        let sent = false
+        for k in 0..count {
+            let i = (n.first + k) % count
+            while offer(n, n.chats[i]) == PROMPT && (count == 1 || n.chunks < (if writing > 0 { 1u64 } else { 2u64 })) {
+                let most = std.num.max(n.chats[i].task.batch, n.conf.prefill)
+                if writing > 0 { most = std.num.min(most, n.conf.chunk) }
+                send(mut n, i, std.num.min(most, stretch(n.chats[i])), 0, now, jobs, urgent)
+                sent = true
+                n.first = (i + 1) % count
+                if count > 1 { break }
+            }
+        }
+        if sent { continue }
+        // One guess, for the chat with the fewest on their way. Several chats guess only while there are stages without work.
+        if count > 1 && flying >= n.stages { return }
+        let best = count
+        for i in 0..count {
+            if offer(n, n.chats[i]) != GUESS || (best < count && n.chats[i].sent - n.chats[i].good >= n.chats[best].sent - n.chats[best].good) { continue }
+            let c = std.mem.replace(mut n.chats[i], Chat.new())
+            let ready = guess(mut c)
+            n.chats[i] = move c
+            if ready { best = i; break }
+        }
+        if best == count { return }
+        send(mut n, best, 1, 0, now, jobs, urgent)
+    }
+}
+
+/// Adds a guess to the tokens, if there is one.
+priv fn guess(mut c: Chat) -> bool {
+    let k = c.sent - c.task.prompt
+    if k < c.task.guess.len() { c.task.toks.push(c.task.guess[k]); c.from.push(SCRIPT); return true }
+    if c.task.lookup.next(c.task.toks, c.good) is .Some(t) {
+        c.task.toks.push(t)
+        c.from.push(LOOKUP)
+        follow(mut c, t)
+        return true
+    }
+    if c.plan.len() == 0 { return false }
+    let t = c.plan[0]
+    c.task.toks.push(t)
+    c.from.push(SPARK)
+    follow(mut c, t)
+    c.task.lookup.broken()
+    c.score.sparks += 1
+    true
+}
+
+/// The next nt tokens of chat i. more: MORE, or 0.
+priv fn send(mut n: Net, i: u64, nt: u64, more: u32, now: u64, jobs: std.sync.Sink<Job>, urgent: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Fs } {
+    let c = std.mem.replace(mut n.chats[i], Chat.new())
+    let flags = if c.sent + nt >= c.task.prompt { ds.wire.WANT_TOKEN | (if c.task.digest { ds.wire.WANT_DIGEST } else { 0u32 }) } else { 0u32 }
+    if c.task.spark > 0 { flags = flags | ds.wire.WANT_STATES | (if c.task.views { ds.layer.WANT_VIEW } else { 0u32 }) }
+    if c.task.check > 0 && c.sent >= c.task.prompt { flags = flags | ds.wire.WANT_ALL }
+    let body = std.bytes.Bytes.new()
+    let toks = c.task.toks[c.sent..(c.sent + nt)].to_vec()
+    for t in toks { body.push_u32_le(t.to_u32()) }
+    c.flying.push(Sent { epoch: c.epoch, pos: c.sent, nt, flags, at: now })
+    let real = c.sent + nt <= c.good
+    if c.sent + nt == c.good { c.fresh = now }
+    c.current += 1
+    let pos = c.sent
+    c.sent += nt
+    let epoch = c.epoch
+    let known = c.task.prompt
+    let snap: Vec<ds.serve.Copy> = []
+    let keep: Vec<std.bytes.Bytes> = []
+    if n.conf.serve {
+        c.past.high = std.num.max(c.past.high, c.sent)
+        if c.cuts.len() > 0 && c.sent == c.cuts[0] {
+            c.cuts = c.cuts[1..c.cuts.len()].to_vec()
+            n.copied += 1
+            snap.push(c.past.room(n.copied, c.sent, i*n.conf.copies, n.conf.copies))
+        }
+        if c.keeps.len() > 0 && c.sent == c.keeps[0][0] {
+            let body = u64s(c.count, c.past.high)
+            for v in [c.keeps[0][1], if c.task.spark > 0 { 1u64 } else { 0u64 }] { body.push_u64_le(v) }
+            keep.push(move body)
+            c.kept = c.sent
+            c.keeps = c.keeps[1..c.keeps.len()].to_vec()
+        }
+    }
+    if pos < known { n.chunks += 1 }
+    n.chats[i] = move c
+    n.moved = std.num.max(n.moved, now)
+    ahead(mut n, i, toks, pos, now)
+    let _ = jobs.send(Job { kind: ds.wire.STEP, flags: if pos < known { flags | PROMPTS } else { flags | more }, chat: i, epoch, pos, nt, body: move body, at: std.perf.now_ns(), wait: 0 })
+    for s in snap { let _ = jobs.send(move Job.new(SNAP, i, epoch, s.pos, u64s(s.slot, s.id))) }
+    for b in move keep { let _ = jobs.send(move Job.new(KEEP, i, epoch, pos + nt, move b)) }
+    if real { let _ = urgent.with(|u: std.sync.Atomic<u64>| -> u64 { u.fetch_add(1, .Release) }) }
+}
+
+// ---- the network thread ----
+
+priv fn nonblocking(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.set_nonblocking(f, true) ?? ()
+    let _ = std.os.into_raw(move f)
+}
+
+priv fn arm(mut p: std.sys.Poller, mut l: ds.wire.Link, tok: std.sys.Token) needs { std.sys.Poll } {
+    if l.fd < 0 || l.armed == !l.idle() { return }
+    l.armed = !l.idle()
+    let what = std.sys.Interest.of(.Readable)
+    std.sys.Poll.modify(mut p, l.fd, tok, if l.armed { what.with(.Writable) } else { what }) ?? ()
+}
+
+priv fn network(move w: Wires) -> Stats needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process } {
+    let Wires { conf, tasks, jobs, outs, poller, urgent, asks, front } = move w
+    let r = conf.run
+    let start = std.perf.now_ns()
+    let chats = [Chat.new() for i in 0..conf.chats]
+    let turn = std.num.min(tasks.len(), conf.chats)
+    for i in 0..turn { chats[i].begin(tasks[i], i + 1, start) }
+    let n = Net { conf, l: [ds.wire.Link.new(), ds.wire.Link.new()], refused: "", next_dial: 0, chats: move chats,
+                  lost: "", lost_at: 0, words: ds.wire.Link.new(), bye_in: false, bye_out: false, tasks, turn, first: 0, asked: false, going: false, over: false, until: 0,
+                  stages: 1, chunks: 0, drafts: [], moved: start, began: start, ended: start, sum: Score.new(), runs: 0, prompts: 0, tokens: 0, later: 0, path: Path { receive: 0, hand: 0 }, pace: ds.check.Pace.new(), behind: 0, copied: 0, round: 0, owed: false,
+                  st: Stats { steps: 0, step_bytes: 0, batches: 0,
+                              batch_tokens: 0, batch_bytes: 0, ahead: 0, largest: 0 } }
+    let door: i32 = try { std.os.into_raw(move std.sys.Net.listen(n.conf.listen, std.sys.ListenOptions {})?) } catch { err => {
+        die(mut n, "cannot listen: $err")
+        -1
+    } }
+    nonblocking(door)
+    say("${name(r)}: listening on ${n.conf.listen.text()}, next stage ${n.conf.next.text()}")
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.perf.now_ns()
+        // Until both neighbours are there: dial the next stage, open the door to the previous one.
+        if n.l[IN].state == ds.wire.DOWN && door >= 0 {
+            let fd = take(door)
+            if fd >= 0 {
+                n.l[IN].start(fd, now)
+                std.sys.Poll.register(mut poller, fd, T_IN, std.sys.Interest.of(.Readable)) ?? ()
+            }
+        }
+        if n.l[OUT].state == ds.wire.DOWN && now >= n.next_dial {
+            let limit = std.os.Timespec { sec: 0, nsec: (std.num.min(500*MS, n.conf.timeout/4)).to_i64() }
+            let fd: i32 = try { std.os.into_raw(move std.sys.Net.connect(n.conf.next, .Some(limit))?) } catch { _ => -1 }
+            n.next_dial = std.perf.now_ns() + 100*MS
+            if fd >= 0 {
+                nonblocking(fd)
+                n.l[OUT].start(fd, now)
+                std.sys.Poll.register(mut poller, fd, T_OUT, std.sys.Interest.of(.Readable)) ?? ()
+                let hello = u64s(r.max_pos, r.keep)
+                for v in n.conf.kernels { hello.push_u64_le(v) }
+                for m in n.conf.marks { hello.push_u64_le(m) }
+                let j = Job.new(ds.wire.HELLO, n.conf.chats, 0, 0, move hello)
+                if n.conf.into.half { j.flags = 1 }
+                put(mut n.l[OUT], r, move j, now)
+            }
+        }
+        pump(mut n, IN, now, jobs)
+        pump(mut n, OUT, now, jobs)
+        if n.lost != "" { hear(mut n, door, now) }
+        let linked = n.l[IN].state >= ds.wire.UP && n.l[OUT].state >= ds.wire.UP
+        if linked && r.first == 0 && !n.asked {
+            n.asked = true
+            n.moved = now
+            let _ = jobs.send(move Job.new(ds.wire.READY, 0, 0, 0, merged(n.conf.marks, [])))
+        }
+        if n.conf.serve && n.going {
+            loop { match asks.try_recv() { .Ok(a) => { act(mut n, move a, now, jobs, front) }, .Err(_) => { break } } }
+            loop { match front.loaded.try_recv() { .Ok(a) => { arrived(mut n, a, now, jobs, front) }, .Err(_) => { break } } }
+        }
+        if r.first == 0 {
+            drive(mut n, now, jobs, urgent)
+            let drafts = std.mem.replace(mut n.drafts, [])
+            for d in move drafts { let _ = jobs.send(move d) }
+            // Once all is over lane 0 finds BYE instead.
+            if n.owed && n.round == 0 && !n.over { n.owed = false; let _ = jobs.send(move Job.new(GO, 0, 0, 0, std.bytes.Bytes.new())) }
+        }
+
+        // What the lanes finished. Nothing leaves before the next stage has greeted.
+        while n.l[OUT].state == ds.wire.UP {
+            match outs.try_recv() {
+                .Ok(o) => {
+                    if o.kind == SNAPPED {
+                        n.chats[o.chat].past.made(std.bytes.load_u64_le(o.body.view_of(), 0), (o.flags & ds.wire.DROPPED) == 0)
+                        continue
+                    }
+                    if o.kind == GO {
+                        // The results before it are counted. If all of them came round, so did drive() for them.
+                        if n.round > 0 { n.owed = true } else if !n.over { let _ = jobs.send(Job.new(GO, 0, 0, 0, std.bytes.Bytes.new())) }
+                        continue
+                    }
+                    if o.kind == FENCE {
+                        let c = n.chats[o.chat]
+                        if !n.over && c.loading > 0 && c.epoch == o.epoch {
+                            let _ = front.loads.send(move ds.store.Load { chat: o.chat, run: c.number, toks: c.task.toks.clone(), same: c.past.same, least: c.own[0] + ds.store.GAIN })
+                        }
+                        continue
+                    }
+                    if o.kind == DRAFTED {
+                        if !n.over && n.chats[o.chat].task.check > 0 { drafted_check(mut n, o.chat, o.epoch, o.body.view_of()) }
+                        else if !n.over { drafted(mut n.chats[o.chat], n.conf.vocab, o.epoch, o.pos + o.nt, (o.flags & ds.wire.DROPPED) != 0, o.body.view_of()) }
+                        drive(mut n, now, jobs, urgent)
+                        continue
+                    }
+                    // Computed, but cancelled since: the next stage does not need the state.
+                    let stale = o.kind == ds.wire.STEP && o.epoch < n.chats[o.chat].live
+                    let flags = if stale { o.flags | ds.wire.DROPPED } else { o.flags }
+                    flags = flags & ~(PROMPTS | MORE)
+                    if n.conf.gather && o.kind == ds.wire.RESULT { n.round += 1 }
+                    let body = if stale { std.bytes.Bytes.new() } else { o.body }
+                    let size = ds.wire.HEAD + body.len()
+                    if o.kind == ds.wire.STEP && (flags & ds.wire.DROPPED) == 0 {
+                        if o.nt == 1 { n.st.steps += 1; n.st.step_bytes += size }
+                        else { n.st.batches += 1; n.st.batch_tokens += o.nt; n.st.batch_bytes += size }
+                    }
+                    if (o.flags & PROMPTS) != 0 {
+                        n.chunks -= 1
+                        drive(mut n, now, jobs, urgent)
+                    }
+                    let counted = is_step(o.flags, o.nt) && (o.kind == ds.wire.STEP || o.kind == ds.wire.RESULT) && (o.flags & ds.wire.DROPPED) == 0
+                    let taken_at = std.perf.now_ns()
+                    if counted { n.path.hand += taken_at - o.at }
+                    if o.kind == ds.wire.BYE {
+                        n.bye_out = true
+                        let t = turns()
+                        for v in [n.path.receive, n.path.hand, n.l[OUT].out_ns, t[0], t[1], t[2], taken_at - start] { body.push_u64_le(v) }
+                    }
+                    n.st.largest = std.num.max(n.st.largest, size)
+                    put(mut n.l[OUT], r, Job { kind: o.kind, flags, chat: o.chat, epoch: o.epoch, pos: o.pos, nt: o.nt, body: move body, at: 0, wait: o.wait }, now)
+                    if counted { n.l[OUT].mark(taken_at) }
+                },
+                .Err(_) => { break },
+            }
+        }
+        for side in 0..2 {
+            if n.l[side].state != ds.wire.UP && n.l[side].state != ds.wire.GREETING { continue }
+            let quiet = side == OUT && n.bye_out          // BYE is the last thing this side says
+            if n.l[side].state == ds.wire.UP && !quiet && now - n.l[side].said > n.conf.timeout/4 {
+                note(mut n.l[side], r, ds.wire.PING, 0, 0, now)
+            }
+            // A failed write shows as a lost connection on the next read, after any last words.
+            let _ = n.l[side].flush()
+            let who = SIDES[side]
+            if n.l[side].state == ds.wire.UP && now > n.l[side].heard + n.conf.timeout {
+                die(mut n, "$who: silent for ${(now - n.l[side].heard)/MS} ms")
+            }
+            if n.l[side].state == ds.wire.GREETING && now > n.l[side].since + 5*SEC { n.l[side].shut(ds.wire.DOWN) }
+        }
+        if n.l[IN].state == ds.wire.CLOSED && n.l[OUT].state == ds.wire.CLOSED { break }
+
+        if !linked && now > start + n.conf.connect {
+            let missing = if n.l[IN].state < ds.wire.UP { "the previous stage did not connect" } else { "no answer from the next stage at ${n.conf.next.text()}" }
+            let last = if n.refused != "" { " (last refused: ${n.refused})" } else { "" }
+            die(mut n, "$missing within ${n.conf.connect/SEC} s$last")
+        }
+        if n.asked && !n.going && now > n.moved + n.conf.ready { die(mut n, "not every stage was ready within ${n.conf.ready/SEC} s") }
+        let waits = !n.conf.serve
+        if n.conf.serve { for i in 0..n.chats.len() { if n.chats[i].flying.len() > 0 { waits = true } } }
+        if n.going && !n.over && waits && now > n.moved + n.conf.step { die(mut n, "no result for ${n.conf.step/SEC} s") }
+
+        arm(mut poller, mut n.l[IN], T_IN)
+        arm(mut poller, mut n.l[OUT], T_OUT)
+        let nap = if linked && n.lost == "" { std.num.min(n.conf.timeout/8, 250*MS) } else { 5*MS }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(nap)) ?? 0
+    }
+    if door >= 0 { std.sys.Net.close_quiet(move std.os.from_raw(door)) }
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sync.Sink.release(move jobs)
+    std.sync.Channel.release(move outs)
+    std.sync.Channel.release(move asks)
+    front.release()
+    std.sync.Shared.release_atomic(move urgent)
+    n.st
+}
+
+// ---- the lanes ----
+
+/// The call lane 0 shows to the others: kind and number of steps, then PER numbers for each: flags, pos, nt, body
+/// length, chat; the bodies as words, one behind the other.
+priv struct Slot { what: Vec<std.sync.Atomic<u64>>, words: Vec<std.sync.Atomic<u32>> }
+
+priv const PER: u64 = 5
+
+@derive(Copy)
+priv struct Work { rows: u64, dropped: u64, steps: u64, step_ns: u64, tokens: u64, batch_ns: u64 }
+
+priv fn Work.none() -> Work { Work { rows: 0, dropped: 0, steps: 0, step_ns: 0, tokens: 0, batch_ns: 0 } }
+
+priv fn Work.text(w: Work, since: Work) -> str {
+    let steps = w.steps - since.steps
+    let tokens = w.tokens - since.tokens
+    "$steps steps of one token, ${spread(w.step_ns - since.step_ns, steps)/1000} us each; $tokens tokens in batches, ${spread(w.batch_ns - since.batch_ns, tokens)/1000} us each; ${w.dropped - since.dropped} steps dropped"
+}
+
+priv fn show(s: Slot, js: [Job]) {
+    s.what[0].store(js[0].kind.to_u64(), .Relaxed)
+    s.what[1].store(js.len(), .Relaxed)
+    let at: u64 = 0
+    for k in 0..js.len() {
+        let d: [u8] = js[k].body.view_of()
+        assert d.len() % 4 == 0 && at + d.len()/4 <= s.words.len()
+        for i in 0..(d.len()/4) { s.words[at + i].store(std.bytes.load_u32_le(d, 4*i), .Relaxed) }
+        at += d.len()/4
+        let v = [js[k].flags.to_u64(), js[k].pos, js[k].nt, d.len(), js[k].chat]
+        for i in 0..PER { s.what[2 + PER*k + i].store(v[i], .Relaxed) }
+    }
+}
+
+/// Which jobs of the queue, from head on, make the next call; a job of kind 0 is one that was taken. One-token steps that
+/// wait go together, up to `together`, and one piece of a prompt with them; without steps, pieces of several prompts.
+/// Where a piece does not fit beside the steps they take turns: after is true if the last call had one.
+/// Nothing overtakes a job of its own chat.
+priv fn pick(queue: [Job], head: u64, live: [u64], together: u64, after: bool) -> Vec<u64> {
+    let held = Vec.filled<bool>(live.len(), false)
+    let steps: Vec<u64> = []
+    let pieces: Vec<u64> = []
+    let tokens: u64 = 0             // of pieces
+    let beside: u64 = 0             // tokens of steps
+    for i in head..queue.len() {
+        let j = queue[i]
+        if j.kind == 0 || j.kind == ds.wire.CANCEL || j.kind == DRAFT { continue }
+        if j.kind == ds.wire.READY || j.kind == ds.wire.BYE { break }
+        if held[j.chat] { continue }
+        let good = j.kind == ds.wire.STEP && j.epoch >= live[j.chat] && (j.flags & ds.wire.DROPPED) == 0
+        if good && is_step(j.flags, j.nt) {
+            if steps.len() < together && beside + j.nt <= ds.layer.MAX_T { steps.push(i); beside += j.nt }
+            else if j.nt > 1 { held[j.chat] = true }
+            continue
+        }
+        held[j.chat] = true
+        if good && (pieces.len() == 0 || (pieces.len() < together && tokens + j.nt <= ds.layer.MAX_T)) { pieces.push(i); tokens += j.nt }
+    }
+    if steps.len() == 0 { return pieces }
+    if pieces.len() == 0 { return steps }
+    let some = std.num.min(steps.len(), together - 1)
+    beside = 0
+    for i in steps[0..some] { beside += queue[i].nt }
+    if some > 0 && queue[pieces[0]].nt + beside <= ds.layer.MAX_T {
+        let out = steps[0..some].to_vec()
+        out.push(pieces[0])
+        return out
+    }
+    if after { steps } else { [pieces[0]] }
+}
+
+/// What a stage did, for BYE.
+priv struct Meter {
+    calls: u64
+    step_calls: u64     // calls with one-token steps
+    jobs: u64
+    steps: u64
+    prompts: u64
+    dropped: u64
+    first: u64          // when the first call began, ns
+    last: u64           // when the last one ended
+    busy: u64
+    step_ns: u64
+    waited: u64
+    longest: u64
+    gap: u64
+    gaps: u64
+    // Of one-token steps alone, each with all of the time: until lane 0 took it, until the layers began, in the layers, packing.
+    queued: u64
+    prepared: u64
+    called: u64
+    packed: u64
+}
+
+/// When the first of them was there.
+priv fn min_at(js: [Job]) -> u64 {
+    let at = js[0].at
+    for j in js { at = std.num.min(at, j.at) }
+    at
+}
+
+/// A call for js, taken at took, ran from t0 to t1.
+priv fn Meter.add(mut a: Meter, js: [Job], took: u64, t0: u64, t1: u64) {
+    if a.calls == 0 { a.first = t0 }
+    else if min_at(js) <= a.last { a.gap += t0 - a.last; a.gaps += 1 }
+    a.calls += 1
+    a.jobs += js.len()
+    a.busy += t1 - t0
+    let single: u64 = 0
+    let all: u64 = 0
+    for j in js {
+        all += j.nt
+        if is_step(j.flags, j.nt) { a.steps += 1; single += j.nt; a.queued += took - std.num.min(took, j.at); a.prepared += t0 - took; a.called += t1 - t0 } else { a.prompts += j.nt }
+        let wait = t0 - std.num.min(t0, j.at)
+        a.waited += wait
+        a.longest = std.num.max(a.longest, wait)
+    }
+    if single > 0 { a.step_calls += 1; a.step_ns += (t1 - t0)*single/all }
+    a.last = t1
+}
+
+priv fn Meter.numbers(a: Meter, first: u64, last: u64) -> [u64; 20] {
+    [first, last, a.calls, a.steps, a.prompts, a.dropped, a.last - a.first, a.busy, a.step_ns, a.waited, a.longest, a.gap, a.gaps, a.step_calls, a.jobs, a.steps, a.queued, a.prepared, a.called, a.packed]
+}
+
+/// The drafter's part of the copies made at pos, once it has all states before it. saves: those for ds.store go to it then.
+priv fn save(d: Drafter, mut states: Vec<ds.spark.Held>, mut due: Vec<[u64; 2]>, mut saves: Vec<ds.store.Save>, back: ds.store.Back, pos: u64) {
+    if saves.len() > 0 {
+        let rest: Vec<ds.store.Save> = []
+        for s in move std.mem.replace(mut saves, []) {
+            if s.toks.len() != pos { rest.push(move s); continue }
+            d.real[0].save(mut s.drafts)
+            let _ = back.saves.try_send(move s)
+        }
+        saves = move rest
+    }
+    if due.len() == 0 { return }
+    let left: Vec<[u64; 2]> = []
+    for w in due { if w[1] == pos { d.real[0].save(mut states[w[0]]) } else { left.push(w) } }
+    due = left
+}
+
+priv fn gone() -> Job { Job.new(0, 0, 0, 0, std.bytes.Bytes.new()) }
+
+/// The drafter, one for all lanes, or its stand-in for tests, of which every lane has its own. Neither: both empty.
+priv struct Drafter { real: Vec<ds.draft.Draft>, fake: Vec<ds.spark_fake.Draft> }
+
+/// --spark-file, which is fake:FILE or fake:MS:FILE for the stand-in, or with views --dspine-file.
+priv fn Drafter.open(file: str, views: bool, m: ds.Model, lanes: u64, max_pos: u64, history: u64, chats: u64, tasks: [Task], options: ds.spark.Options, move tree: experts.Tree) -> Drafter
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel, std.sys.IoError } {
+    let d = Drafter { real: [], fake: [] }
+    if file.starts_with("fake:") && !views {
+        d.fake.push(ds.spark_fake.Draft.open(file[5..file.len()], ds.layer.tap_bytes(m.hp), chats)?)
+        return d
+    }
+    // A resumed prompt can diverge up to Run.keep positions before a saved
+    // cut. The drafter still needs a whole attention window at that point.
+    let real = if views { ds.draft.Draft.dspine2(file, m, lanes, max_pos, history, chats, move tree)? } else { ds.draft.Draft.with_chats(file, m, lanes, max_pos, history, chats, options, move tree)? }
+    let taps = real.spec.taps.clone()
+    if views {
+        let v = real.view(0)
+        if taps != ds.layer.VIEW_TAPS.to_vec() || v.window != ds.layer.VIEW_KEYS.to_vec() || v.global != [ds.layer.VIEW_ROWS] { fail ds.BadModel { what: "drafter: it reads other layers than the relay sends" } }
+        let fits = m.hp.layers == ds.layer.VIEW_KEYS[2] + 1 && real.spec.width == ds.layer.view_bytes(m.hp)
+        for g in ds.layer.VIEW_INDEX { fits = fits && m.wiring[g].kv_src == ds.layer.VIEW_ROWS.to_i64() && m.wiring[g].ratio > 0 }
+        if !fits { fail ds.BadModel { what: "drafter: the main model does not have the layers and keys it reads" } }
+    }
+    else { for k in 0..taps.len() {
+        if taps.len() != ds.layer.TAPS || taps[k] + ds.layer.TAPS != m.hp.layers + k { fail ds.BadModel { what: "drafter: it does not read the last ${ds.layer.TAPS} layers" } }
+    } }
+    for t in tasks { if t.spark > real.spec.depth { fail ds.BadModel { what: "drafter: it makes ${real.spec.depth} guesses at a time, not ${t.spark}" } } }
+    // The guesses of a step are positions one after another.
+    if real.spec.branch != 1 || real.spec.views != views { fail ds.BadModel { what: "drafter: the relay takes chains from observed states only" } }
+    d.real.push(move real)
+    d
+}
+
+/// Which head a token gets.
+priv const GREEDY: u64 = 0
+priv const DRAWN: u64 = 1
+priv const WHOLE: u64 = 2
+
+/// A step in a call: its tokens are those of the lane's batch from at on.
+@derive(Copy)
+priv struct Piece { flags: u32, pos: u64, nt: u64, chat: u64, at: u64 }
+
+/// Runs what the network thread hands over until BYE.
+priv struct Completed { work: Work, capture: ds.p2.Capture }
+
+priv fn lane(m: ds.Model, codes: [bool], sh: ds.layer.Shared, into: ds.hop.Plan, onto: ds.hop.Plan, slot: Slot, id: u64, trap_at: u64, delay: [u64], together: u64, checks: bool, gather: bool, short_draws: bool, copies: u64,
+             jobs: std.sync.Channel<Job>, outs: std.sync.Sink<Job>, waker: std.sys.Waker, drafter: Drafter, urgent: std.sync.Shared<std.sync.Atomic<u64>>, long: Vec<ds.layer.Prefill>, back: ds.store.Back) -> Completed needs { ds.pin.Placement, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if sh.tree.cpus.len() > 0 && !ds.pin.pin(sh.tree.cpus[id]) {
+        say("cannot pin lane $id to CPU ${sh.tree.cpus[id]}")
+        std.sys.Process.exit(1)
+    }
+    let ln = ds.layer.Lane.new(m, sh, id, ds.dump.Probe.off())
+    let prompt: Vec<u64> = []
+    let next_prompt = sh.chats
+    if codes.len() != 0 {
+        ln.experts.gates = [experts.Activation.new(m.hp.ff) for l in 0..m.hp.layers]
+        if id == 0 {
+            prompt = [i for i in 0..sh.chats]
+            ln.capture.x = [experts.Activation.new(m.hp.n) for l in 0..m.hp.layers]
+            ln.capture.h = [experts.Activation.new(m.hp.n) for l in 0..m.hp.layers]
+        }
+    }
+    let fused: u64 = 0
+    let fuse_ns: u64 = 0
+    let mine_long = [ds.layer.PrefillLane.new(m, sh, long[i]) for i in 0..long.len()]
+    let toks: Vec<Vec<u64>> = [[] for i in 0..sh.chats]
+    let nothing: Vec<u8> = []
+    let work = Work.none()
+    let each = [Work.none() for i in 0..sh.chats]       // of the run in every place
+    let meter = Meter { jobs: 0, calls: 0, step_calls: 0, steps: 0, prompts: 0, dropped: 0, first: 0, last: 0, busy: 0, step_ns: 0, waited: 0, longest: 0, gap: 0, gaps: 0, queued: 0, prepared: 0, called: 0, packed: 0 }
+    let after = false               // the last call was for a prompt
+    let queue: Vec<Job> = []        // taken from jobs, from queue[head] on
+    let head: u64 = 0
+    let owed = false                // the results of the last call may still have to come round, see GO
+    let live = Vec.filled<u64>(sh.chats, 0)
+    let fake = [f.clone() for f in drafter.fake]
+    let later: Vec<Job> = []        // drafts, from later[late] on; they wait until there is nothing else to do
+    let late: u64 = 0
+    let draw = m.first + 1
+    let took: u64 = 0               // when lane 0 took the steps of this call
+    let calm: u64 = 0               // urgent as it was before this lane last looked for jobs
+    // With --serve, in lane 0: copies of rings, of what the main model and the drafter have; those the drafter still has to make, place and position;
+    // and states of runs that are over, for the drafter.
+    let rings = [ds.layer.Held.new() for i in 0..(if id == 0 { copies } else { 0u64 })]
+    let states = [ds.spark.Held.new() for i in 0..rings.len()]
+    let due: Vec<Vec<[u64; 2]>> = [[] for i in 0..sh.chats]
+    // --phases 2: the timings of a pass of k words are added up from 32*(k - 1) on, laid out like Phases.sum.
+    let by_size = Vec.filled<u64>(if sh.profile == 2 { 32*ds.layer.MAX_T } else { 0 }, 0)
+    let before = [0u64; 19]
+    let saves: Vec<Vec<ds.store.Save>> = [[] for i in 0..sh.chats]      // with --store: they wait for the drafter's states
+    let dice = [ds.serve.Dice.none() for i in 0..sh.chats]
+    let stands = [[0u64, 0] for i in 0..sh.chats]       // epoch and end of the last step that lane 0 took of a chat
+    loop {
+        let mine: Vec<Job> = []         // the steps of this call, in lane 0
+        if id == 0 {
+            if owed {
+                owed = false
+                // What waits stays in front of what comes now, so chats take turns where there are more than fit one call.
+                let rest: Vec<Job> = []
+                for j in move std.mem.replace(mut queue, []) { if j.kind != 0 { rest.push(move j) } }
+                queue = move rest
+                head = 0
+                loop { match jobs.try_recv() { .Ok(more) => { queue.push(more) }, .Err(_) => { break } } }
+                // With a full call here already there is nothing to wait for: the results come round during that call.
+                let ready: u64 = 0
+                let ends = false
+                for j in queue {
+                    if j.kind == ds.wire.STEP && is_step(j.flags, j.nt) && j.epoch >= live[j.chat] { ready += 1 }
+                    if j.kind == ds.wire.BYE { ends = true }
+                }
+                let waits = ready < together && !ends
+                if waits { let _ = outs.send(Job.new(GO, 0, 0, 0, std.bytes.Bytes.new())); waker.wake() }
+                while waits {
+                    let j = jobs.recv() ?? Job.new(ds.wire.BYE, 0, 0, 0, std.bytes.Bytes.new())
+                    if j.kind == GO { break }
+                    let end = j.kind == ds.wire.BYE
+                    queue.push(move j)
+                    if end { break }
+                }
+            }
+            loop {
+                // Everything that is there, as a CANCEL behind the next step may be about it.
+                if head == queue.len() {
+                    queue = []
+                    head = 0
+                    if late == later.len() {
+                        later = []
+                        late = 0
+                        queue.push(jobs.recv() ?? Job.new(ds.wire.BYE, 0, 0, 0, std.bytes.Bytes.new()))
+                    }
+                }
+                // The steps of one call come one by one. In a call of its own the first would leave the others behind.
+                while queue.len() > head && queue[queue.len() - 1].kind == ds.wire.STEP && (queue[queue.len() - 1].flags & MORE) != 0 {
+                    queue.push(jobs.recv() ?? Job.new(ds.wire.BYE, 0, 0, 0, std.bytes.Bytes.new()))
+                }
+                calm = urgent.with(|u: std.sync.Atomic<u64>| -> u64 { u.load(.Acquire) })
+                loop { match jobs.try_recv() { .Ok(more) => { queue.push(more) }, .Err(_) => { break } } }
+                // The next steps wait for all drafts, so those come first.
+                // SNAP (and KEEP) registers the pending drafter copy. If its result
+                // already came round, observing it first loses the copy.
+                if checks {
+                    for i in head..queue.len() {
+                        if queue[i].kind == SNAP || queue[i].kind == KEEP { break }
+                        if queue[i].kind == DRAFT { later.push(std.mem.replace(mut queue[i], gone())) }
+                    }
+                }
+                while late < later.len() && later[late].kind == 0 { late += 1 }
+                while head < queue.len() && (queue[head].kind == DRAFT || queue[head].kind == 0) {
+                    if queue[head].kind == DRAFT { later.push(std.mem.replace(mut queue[head], gone())) }
+                    head += 1
+                }
+                if head == queue.len() || (checks && late < later.len()) {
+                    if late == later.len() { continue }
+                    let j = std.mem.replace(mut later[late], gone())
+                    late += 1
+                    // Only what follows the last real token is worth a draft; the others just add their states.
+                    mine.push(move j)
+                    show(slot, mine)
+                    if !checks && late < later.len() { slot.words[2].store(0, .Relaxed); slot.words[3].store(0, .Relaxed) }
+                    break
+                }
+                for i in head..queue.len() { if queue[i].kind == ds.wire.CANCEL { live[queue[i].chat] = std.num.max(live[queue[i].chat], queue[i].epoch) } }
+                if queue[head].kind == ds.wire.STEP && queue[head].epoch >= live[queue[head].chat] && (queue[head].flags & ds.wire.DROPPED) == 0 {
+                    for i in pick(queue, head, live, together, after) { mine.push(std.mem.replace(mut queue[i], gone())) }
+                    if copies > 0 { for k in 0..mine.len() { stands[mine[k].chat] = [mine[k].epoch, mine[k].pos + mine[k].nt] } }
+                    after = !is_step(mine[mine.len() - 1].flags, mine[mine.len() - 1].nt)
+                    took = std.perf.now_ns()
+                    if delay.len() > 3 && delay[0] > 0 {
+                        for p in mine { say("relay test: starting chat ${p.chat} through ${p.pos + p.nt}") }
+                    }
+                    show(slot, mine)
+                    break
+                }
+                if queue[head].kind == RESUME {
+                    mine.push(std.mem.replace(mut queue[head], gone()))
+                    head += 1
+                    show(slot, mine)
+                    break
+                }
+                let j = std.mem.replace(mut queue[head], gone())
+                head += 1
+                if j.kind == SNAP {
+                    let to = std.bytes.load_u64_le(j.body.view_of(), 0)
+                    // Of the step before it, also if a guess behind that was turned back by now.
+                    let good = stands[j.chat][0] == j.epoch && stands[j.chat][1] == j.pos
+                    if good {
+                        rings[to].take(sh, ln, j.chat)
+                        // The states up to here have yet to come round.
+                        states[to].full = false
+                        if drafter.real.len() > 0 { due[j.chat].push([to, j.pos]) }
+                    }
+                    let _ = outs.send(Job { kind: SNAPPED, flags: if good { 0u32 } else { ds.wire.DROPPED }, chat: j.chat, epoch: j.epoch, pos: j.pos, nt: 0, body: u64s(std.bytes.load_u64_le(j.body.view_of(), 8), 0), at: 0, wait: 0 })
+                    waker.wake()
+                    continue
+                }
+                if j.kind == FENCE { let _ = outs.send(move j); waker.wake(); continue }
+                if j.kind == KEEP {
+                    if stands[j.chat][0] != j.epoch || stands[j.chat][1] != j.pos { continue }
+                    // Four ring copies in the memory estimate: one being written, one
+                    // queued, two here (including this KEEP) across all chats. Only
+                    // lane 0 produces saves. Never wait for disk on any handoff.
+                    let waiting: u64 = 0
+                    for pending in saves { waiting += pending.len() }
+                    if waiting >= 2 { continue }
+                    let v = [std.bytes.load_u64_le(j.body.view_of(), 8*i) for i in 0..4]
+                    let s = ds.store.Save { chat: j.chat, count: v[0], toks: toks[j.chat][0..j.pos].to_vec(), high: v[1], named: v[2] != 0, ring: ds.layer.Held.new(), drafts: ds.spark.Held.new(), at: std.perf.now_ns() }
+                    s.ring.take(sh, ln, j.chat)
+                    if v[3] != 0 && drafter.real.len() > 0 { saves[j.chat].push(move s) } else { let _ = back.saves.try_send(move s) }
+                    continue
+                }
+                if j.kind == ds.wire.CANCEL { continue }
+                if j.kind == ds.wire.STEP {
+                    work.dropped += 1
+                    each[j.chat].dropped += 1
+                    meter.dropped += 1
+                    let kind = if m.last < m.hp.layers { ds.wire.STEP } else { ds.wire.RESULT }
+                    let _ = outs.send(Job { kind, flags: j.flags | ds.wire.DROPPED, chat: j.chat, epoch: j.epoch, pos: j.pos, nt: j.nt, body: std.bytes.Bytes.new(), at: 0, wait: j.wait })
+                    waker.wake()
+                    continue
+                }
+                let end = j.kind == ds.wire.BYE
+                if j.kind == ds.wire.RESTART {
+                    for i in late..later.len() { if later[i].kind != 0 && later[i].chat == j.chat && later[i].epoch < j.epoch {
+                        let d = std.mem.replace(mut later[i], gone())
+                        // Apply the last observations before handing off saves. A
+                        // normal completion can still have its final states here.
+                        if copies > 0 && drafter.real.len() > 0 {
+                            drafter.real[0].turn_to(j.chat)
+                            if d.pos == 0 { drafter.real[0].rewind(0) }
+                            drafter.real[0].observe(d.pos, d.nt, d.body.view_of()[16..d.body.len()])
+                            save(drafter, mut states, mut due[j.chat], mut saves[j.chat], back, d.pos + d.nt)
+                        }
+                    } }
+                    // Cancelled steps may never supply states. An idle chat must
+                    // not hold any of the shared save budget until its next run.
+                    for s in move std.mem.replace(mut saves[j.chat], []) { let _ = back.saves.try_send(move s) }
+                    say("stage ${m.first}-${m.last}: run ${std.bytes.load_u64_le(j.body.view_of(), 0)}: ${each[j.chat].text(Work.none())}")
+                    each[j.chat] = Work.none()
+                    // RESTARTs arrive in the order the network thread assigns tasks.
+                    if codes.len() != 0 { prompt[j.chat] = next_prompt; next_prompt += 1 }
+                }
+                if end {
+                    for c in move std.mem.replace(mut saves, []) { for s in move c { let _ = back.saves.try_send(move s) } }
+                    for v in meter.numbers(m.first, m.last) { j.body.push_u64_le(v) }
+                    slot.what[0].store(ds.wire.BYE.to_u64(), .Relaxed)
+                }
+                let _ = outs.send(move j)
+                waker.wake()
+                if end { break }
+            }
+        }
+        let _ = sh.team.wait()
+        if slot.what[0].load(.Relaxed) == ds.wire.BYE.to_u64() { break }
+        let t0 = std.perf.now_ns()
+        let flags = slot.what[2].load(.Relaxed).to_u32()
+        let pos = slot.what[3].load(.Relaxed)
+        let nt = slot.what[4].load(.Relaxed)
+        let len = slot.what[5].load(.Relaxed)
+        if slot.what[0].load(.Relaxed) == RESUME.to_u64() {
+            let chat = slot.what[2 + 4].load(.Relaxed)
+            let v = [slot.words[2*i].load(.Relaxed).to_u64() | (slot.words[2*i + 1].load(.Relaxed).to_u64() << 32) for i in 0..6]
+            let _ = sh.team.wait()          // as below
+            dice[chat] = ds.serve.Dice { temp: std.f64.from_bits(v[1]), top_p: std.f64.from_bits(v[2]), seed: v[3], seeded: true }
+            let foreign = v[4] != ds.serve.NONE
+            if v[0] != ds.serve.NONE || foreign { ln.forget(sh, chat) }
+            let real = drafter.real.len() > 0
+            if id == 0 && real {
+                drafter.real[0].turn_to(chat)
+                due[chat] = []
+            }
+            if foreign {
+                if v[4] != SHELF {
+                    // For cancellation tests, hold a reader behind lane 0.
+                    let delayed = id == 1 && delay.len() > 3 && delay[3] > 0
+                    if delayed { std.sys.Clock.sleep(std.time.nanos(delay[3])) }
+                    back.copy_rows(sh, m.hp.head + m.hp.idx_head, v[4], chat, v[5], pos, id)
+                    if delayed { say("relay test: copied rows to chat $chat") }
+                }
+                ln.forget_rows()
+                toks[chat] = back.desk.text(chat, pos)
+                // Even without a drafter, FENCE must not release the loader to
+                // overwrite either chat while another lane is still copying.
+                let _ = sh.team.wait()
+                if real {
+                    give_share(m, sh, drafter.real[0], id, chat, pos)
+                    let _ = sh.team.wait()
+                }
+            }
+            if id != 0 { continue }
+            if v[4] == SHELF {
+                let kit = back.desk.take(chat)
+                // Without rings it is that of a run behind this one, which was given up.
+                if kit.ring.raw.len() > 0 { kit.ring.put(sh, mut ln, chat) }
+                if real { drafter.real[0].rewind(0); if kit.drafts.full { kit.drafts.base = 0; drafter.real[0].restore(kit.drafts) } }
+            } else if v[0] != ds.serve.NONE {
+                rings[v[0]].put(sh, mut ln, chat)
+                if real && foreign { drafter.real[0].rewind(0) }
+                if real && states[v[0]].full {
+                    let base = states[v[0]].base
+                    if foreign { states[v[0]].base = 0 }        // it has the rows of all positions now
+                    drafter.real[0].restore(states[v[0]])
+                    states[v[0]].base = base
+                }
+            }
+            if real { drafter.real[0].rewind(pos) }
+            continue
+        }
+        if slot.what[0].load(.Relaxed) == DRAFT.to_u64() {
+            let copy = if id == 0 || fake.len() > 0 { len } else { 16u64 }
+            let state = std.bytes.Bytes.with_capacity(copy)
+            for i in 0..(copy/4) { state.push_u32_le(slot.words[i].load(.Relaxed)) }
+            let d = state.view_of()
+            let guesses: Vec<u64> = []
+            let sure: Vec<f32> = []
+            let token = std.bytes.load_u64_le(d, 0)
+            let many = std.bytes.load_u64_le(d, 8)
+            let whole = true
+            let chat = slot.what[2 + 4].load(.Relaxed)
+            // Lane 0 must not show the next job before the others have read this one, and a draft may have no meeting.
+            let _ = sh.team.wait()
+            if fake.len() > 0 {
+                fake[0].turn_to(chat, flags.to_u64())
+                if pos == 0 { fake[0].rewind(0) }
+                fake[0].observe(pos, nt, d[16..d.len()])
+                if many > 0 { fake[0].propose(token, pos + nt, many, mut guesses, mut sure) }
+            } else {
+                if id == 0 {
+                    drafter.real[0].turn_to(chat)
+                    if pos == 0 { drafter.real[0].rewind(0) }
+                    drafter.real[0].observe(pos, nt, d[16..d.len()])
+                    save(drafter, mut states, mut due[chat], mut saves[chat], back, pos + nt)
+                }
+                let nodes: Vec<ds.draft.Node> = []
+                let view = drafter.real[0].view(pos + nt)
+                if many > 0 && checks { drafter.real[0].propose(m, view, id, token, pos + nt, many, mut nodes) }
+                else if many > 0 {
+                    whole = urgent.with(|u: std.sync.Atomic<u64>| -> bool { drafter.real[0].propose_while(m, view, id, token, pos + nt, many, u, calm, mut nodes) })
+                }
+                for g in nodes { guesses.push(g.token); sure.push(g.conf) }
+            }
+            if id == 0 {
+                // Local DRAFTED header: actual start/end and the variable part of catch-up.
+                // Lane 0 sees all chats in order, even drafts later discarded by epoch.
+                let body = u64s(t0, std.perf.now_ns())
+                if many > 0 && checks && drafter.real.len() > 0 && drafter.real[0].spec.views {
+                    let a = drafter.real[0].tally(m)
+                    body.push_u64_le(a.catchup_ns - fuse_ns)
+                    body.push_u64_le(a.states - fused)
+                    fuse_ns = a.catchup_ns
+                    fused = a.states
+                } else { body.push_u64_le(0); body.push_u64_le(0) }
+                for i in 0..guesses.len() { body.push_u64_le(guesses[i]); body.push_u32_le(sure[i].to_bits()) }
+                let _ = outs.send(Job { kind: DRAFTED, flags: if whole { 0u32 } else { ds.wire.DROPPED }, chat: mine[0].chat, epoch: mine[0].epoch, pos, nt, body: move body, at: 0, wait: 0 })
+                waker.wake()
+            }
+            continue
+        }
+        // Passes of the next words only: a prompt's words come in other numbers.
+        ln.counting = sh.sharing.len() > 0
+        for k in 0..slot.what[1].load(.Relaxed) {
+            if (slot.what[2+PER*k].load(.Relaxed).to_u32() & PROMPTS) != 0 { ln.counting = false }
+        }
+        ln.timing.active = sh.profile != 0
+        if sh.profile == 1 {
+            for k in 0..slot.what[1].load(.Relaxed) {
+                if slot.what[4+PER*k].load(.Relaxed) != 1 || (slot.what[2+PER*k].load(.Relaxed).to_u32() & PROMPTS) != 0 {
+                    ln.timing.active = false
+                    break
+                }
+            }
+        }
+        // The passes of next words, by their number: a pass that also holds a prompt's words is none of them.
+        let decodes = sh.profile == 2
+        if decodes {
+            for k in 0..slot.what[1].load(.Relaxed) {
+                if (slot.what[2+PER*k].load(.Relaxed).to_u32() & PROMPTS) != 0 { decodes = false }
+            }
+            if decodes { before = ln.timing.sum }
+        }
+        ln.timing.mark(0)
+        let parts: Vec<Piece> = []
+        let spots: Vec<ds.layer.Spot> = []
+        let asked: Vec<u64> = []        // tokens the output head runs on
+        let from: u64 = 0
+        ln.has_cand = false             // the state brings the choice, or a layer makes it
+        for k in 0..slot.what[1].load(.Relaxed) {
+            let v = [slot.what[2 + PER*k + i].load(.Relaxed) for i in 0..PER]
+            let p = Piece { flags: v[0].to_u32(), pos: v[1], nt: v[2], chat: v[4], at: spots.len() }
+            let state = std.bytes.Bytes.with_capacity(v[3])
+            for i in 0..(v[3]/4) { state.push_u32_le(slot.words[from + i].load(.Relaxed)) }
+            from += v[3]/4
+            let c = p.chat
+            // A new run starts at position 0. The rings and rows of the last one stay, but no position reads one that this
+            // run has not written before (Shared.new).
+            if toks[c].len() > p.pos { toks[c].truncate(p.pos) }
+            assert toks[c].len() == p.pos
+            for t in 0..p.nt { toks[c].push(ds.hop.token(state.view_of(), t)) }
+            if p.nt > ds.layer.MAX_T {
+                // Alone in its call, see pick.
+                if (p.flags & ds.wire.WANT_TOKEN) != 0 { asked.push(0) }
+                parts.push(p)
+                continue
+            }
+            for t in 0..p.nt { spots.push(ds.layer.Spot { chat: c, pos: p.pos + t }) }
+            if id == 0 && codes.len() != 0 {
+                for t in p.pos..(p.pos+p.nt) { ln.capture.begin(m.hp,prompt[c],t,toks[c][t],codes[prompt[c]]) }
+            }
+            if p.pos >= trap_at { let _ = nothing[p.pos] }          // a mistake in a layer, for tests
+            if m.first == 0 { ds.layer.embed_at(m, mut ln, toks[c], p.pos, p.nt, p.at) }
+            else { ds.hop.decode(into, sh, mut ln, state.view_of(), c, p.at, p.pos, p.nt) }
+            if (p.flags & ds.wire.WANT_TOKEN) != 0 { for t in (if (p.flags & ds.wire.WANT_ALL) != 0 { 0 } else { p.nt - 1 })..p.nt { asked.push(p.at + t) } }
+            parts.push(p)
+        }
+        let stretch = parts.len() == 1 && parts[0].nt > ds.layer.MAX_T
+        let all = if stretch { parts[0].nt } else { spots.len() }
+        ln.timing.mark(1)
+        let front = false
+        let taps: Vec<u16> = []
+        let tapped = false
+        let viewed = false
+        for p in parts { if id == 0 && !stretch && m.last == m.hp.layers && (p.flags & ds.wire.WANT_STATES) != 0 { if (p.flags & ds.layer.WANT_VIEW) != 0 { viewed = true } else { tapped = true } } }
+        let view = ds.layer.View.new(m.hp, if viewed { all } else { 0u64 })
+        if tapped { taps = Vec.filled<u16>(all*ds.layer.TAPS*m.hp.n, 0) }
+        let t1 = std.perf.now_ns()
+        if stretch {
+            let p = parts[0]
+            if !ds.layer.prefill(m, sh, long[0], mut mine_long[0], mut ln, toks[p.chat], p.chat, p.pos, p.nt, p.flags) {
+                if id == 0 { say("stage ${m.first}-${m.last}: error: cannot read the Engram table"); std.sys.Process.exit(1) }
+            }
+            if (p.flags & ds.wire.WANT_STATES) != 0 && drafter.real.len() > 0 { hand_over(m, sh, drafter.real[0], id, p) }
+            ds.layer.wait_all(sh, mut ln)
+        }
+        for li in 0..(if stretch { 0 } else { m.last - m.first }) {
+            // As late as possible: the network thread asked for the rows when it heard of the step.
+            if m.layers[li].engram >= 0 && !front {
+                front = true
+                // Lane 0 reads for all of them.
+                if id == 0 {
+                    for p in parts {
+                        if sh.cache.on() {
+                            if ds.layer.engram_plan(m, sh, toks[p.chat], p.pos, p.nt, p.at) is .Some(n) { work.rows += n; continue }
+                            say("stage ${m.first}-${m.last}: error: cannot read the Engram table")
+                            std.sys.Process.exit(1)
+                        }
+                        let rows = std.bytes.Bytes.new()
+                        if ds.layer.engram_rows(m, toks[p.chat], p.pos, p.nt) is .Some(v) { rows = v } else {
+                            say("stage ${m.first}-${m.last}: error: cannot read the Engram table")
+                            std.sys.Process.exit(1)
+                        }
+                        work.rows += rows.len()/(2*m.hp.row_width)
+                        ds.layer.engram_share(m, sh, rows.view_of(), p.nt, p.at)
+                    }
+                }
+                ds.layer.engram_join(sh, mut ln)
+                for k in 0..parts.len() {
+                    let p = parts[k]
+                    ds.layer.engram_front_at(m, sh, mut ln, nothing, toks[p.chat], p.pos, p.nt, nothing, p.at, k + 1 == parts.len())
+                }
+            }
+            if tapped && m.first + li + ds.layer.TAPS >= m.hp.layers { ds.layer.tap(ln, m.hp.n, all, m.first + li + ds.layer.TAPS - m.hp.layers, mut taps) }
+            if viewed { view.enter(ln, m.hp.n, m.first + li) }
+            ds.layer.layer_of(m, li, sh, mut ln, nothing, spots)
+            if viewed { view.leave(m, sh, ln, m.first + li, spots) }
+        }
+        ln.timing.mark(12)
+        let chosen: Vec<u64> = []
+        let digests: Vec<u64> = []
+        if m.last == m.hp.layers && asked.len() > 0 {
+            // What a token gets depends on its own chat alone, never on the others in the call: the greedy head, the short one
+            // by chance, or all logits.
+            let short = ds.layer.draws(m, sh)
+            let way: Vec<u64> = []
+            let whose: Vec<[u64; 2]> = []       // chat, and the position the token will have
+            let told: Vec<bool> = []
+            for p in parts {
+                if (p.flags & ds.wire.WANT_TOKEN) == 0 { continue }
+                let c = dice[p.chat]
+                for t in 0..(if (p.flags & ds.wire.WANT_ALL) != 0 { p.nt } else { 1 }) {
+                    way.push(if !short { WHOLE } else if c.temp <= 0.0 { GREEDY } else if short_draws && c.top_p >= 1.0 { DRAWN } else { WHOLE })
+                    // A stretch has one token for the head, which is not at its place in the batch.
+                    whose.push([p.chat, if stretch { p.pos + p.nt } else { p.pos + (asked[way.len() - 1] - p.at) + 1 }])
+                    told.push((p.flags & ds.wire.WANT_DIGEST) != 0)
+                }
+            }
+            chosen = Vec.filled<u64>(asked.len(), 0)
+            digests = Vec.filled<u64>(asked.len(), 0)
+            let before_it = false
+            for w in [GREEDY, DRAWN, WHOLE] {
+                let some = [k for k in 0..asked.len() if way[k] == w]
+                if some.len() == 0 { continue }
+                // Lane 0 reads the logits of one head before the next one writes its own.
+                if before_it { ds.layer.wait_all(sh, mut ln) }
+                before_it = true
+                let ts = [asked[k] for k in some]
+                let lost = Vec.filled<bool>(some.len(), false)
+                let got: Vec<u64> = []
+                if w == GREEDY { got = ds.layer.heads(m, sh, mut ln, nothing, ts) }
+                else if w == DRAWN {
+                    let how = [ds.layer.Draw.of(dice[whose[k][0]].temp, dice[whose[k][0]].seed, whose[k][1]) for k in some]
+                    let (a, b) = ds.layer.draw_heads(m, sh, mut ln, nothing, ts, how)
+                    got = a
+                    lost = b
+                } else { got = ds.layer.exact_heads(m, sh, mut ln, nothing, ts) }
+                for i in 0..some.len() {
+                    let k = some[i]
+                    if lost[i] { way[k] = WHOLE; continue }
+                    let c = dice[whose[k][0]]
+                    if id == 0 && w == WHOLE && c.temp > 0.0 {
+                        let at = sh.vocab + i*m.hp.vocab
+                        got[i] = c.pick(sh.f[at..(at + m.hp.vocab)], whose[k][1])
+                    }
+                    chosen[k] = got[i]
+                    let all_logits = w == WHOLE || m.quick.len() == 0 || sh.all_scores || m.head == ds.quick.CHECK
+                    if id == 0 && told[k] { digests[k] = ds.layer.digest_of(m, sh, ln, asked[k], i, all_logits) }
+                }
+            }
+        }
+        if ln.timing.active {
+            ln.timing.mark(0)
+            ln.timing.since = 0
+            ln.timing.sum[15] += 1
+            ln.timing.sum[16] += all
+            if decodes && all <= ds.layer.MAX_T { for j in 0..19 { by_size[32*(all - 1) + j] += ln.timing.sum[j] - before[j] } }
+        }
+        if id != 0 { continue }
+        if delay[0] > 0 {
+            // The third number makes calls uneven: from 1 - x to 1 + 2x times as long, the same on average.
+            draw = draw*48271 % 2147483647
+            let u = draw % 1000
+            let until = t1 + (delay[0] + delay[1]*(all - 1))/1000*(1000 - 10*delay[2] + 30*delay[2]*u/1000*u/1000)/1000*1000
+            let now = std.perf.now_ns()
+            if now < until { std.sys.Clock.sleep(std.time.nanos(until - now)) }
+        }
+        let t2 = std.perf.now_ns()
+        meter.add(mine, took, t1, t2)
+        let next: u64 = 0
+        let behind: u64 = 0         // results of checks that follow
+        for p in parts { if (p.flags & ds.wire.WANT_ALL) != 0 { behind += 1 } }
+        for k in 0..parts.len() {
+            let p = parts[k]
+            let body = std.bytes.Bytes.new()
+            let kind = ds.wire.STEP
+            if m.last < m.hp.layers { body = ds.hop.encode(onto, sh, ln, toks[p.chat], p.chat, p.at, p.pos, p.nt) }
+            else {
+                kind = ds.wire.RESULT
+                body = u64s(0, 0)
+                if (p.flags & ds.wire.WANT_ALL) != 0 {
+                    behind -= 1
+                    body = std.bytes.Bytes.new()
+                    for t in 0..p.nt { body.push_u64_le(chosen[next]); body.push_u64_le(digests[next]); next += 1 }
+                    for v in [t2 - t1, all, behind] { body.push_u64_le(v) }
+                } else if (p.flags & ds.wire.WANT_TOKEN) != 0 { body = u64s(chosen[next], digests[next]); next += 1 }
+                if stretch && (p.flags & ds.wire.WANT_STATES) != 0 {
+                    let told = std.num.min(p.nt, long[0].tail)*ds.layer.state_bytes(m.hp, p.flags)/2
+                    let states = long[0].states[0..told]
+                    for i in 0..told { body.push_u16_le(states[i].load(.Relaxed)) }
+                } else if (p.flags & ds.wire.WANT_STATES) != 0 && (p.flags & ds.layer.WANT_VIEW) != 0 {
+                    let w = ds.layer.view_bytes(m.hp)
+                    body.push_bytes(view.bytes[(p.at*w)..((p.at + p.nt)*w)])
+                } else if (p.flags & ds.wire.WANT_STATES) != 0 {
+                    let w = ds.layer.TAPS*m.hp.n
+                    for v in taps[(p.at*w)..((p.at + p.nt)*w)] { body.push_u16_le(v) }
+                }
+            }
+            let packed = std.perf.now_ns()
+            let wait = mine[k].wait + (t1 - std.num.min(t1, mine[k].at))/1000
+            if gather { owed = true }
+            let _ = outs.send(Job { kind, flags: p.flags, chat: p.chat, epoch: mine[k].epoch, pos: p.pos, nt: p.nt, body: move body, at: packed, wait })
+            waker.wake()
+            if is_step(p.flags, p.nt) { meter.packed += packed - t2 }
+            let ns = (t2 - t1)*p.nt/all
+            if p.nt == 1 { work.steps += 1; work.step_ns += ns; each[p.chat].steps += 1; each[p.chat].step_ns += ns }
+            else { work.tokens += p.nt; work.batch_ns += ns; each[p.chat].tokens += p.nt; each[p.chat].batch_ns += ns }
+        }
+    }
+    if sh.profile > 0 {
+        for j in 0..19 { sh.report[id*32+j].store(ln.timing.sum[j],.Relaxed) }
+        for i in 0..by_size.len() { sh.report[32*sh.lanes + id*by_size.len() + i].store(by_size[i],.Relaxed) }
+    }
+    ln.capture.gates = std.mem.replace(mut ln.experts.gates, [])
+    Completed { work, capture: std.mem.replace(mut ln.capture, ds.p2.Capture.off()) }
+}
+
+/// Before a drafter observes only the end of a long step: a new text begins, or it gets the rows it reads of all positions.
+/// Each lane copies its share, from the first row on, as positions before this step may have come in short ones.
+priv fn hand_over(m: ds.Model, sh: ds.layer.Shared, d: ds.draft.Draft, id: u64, p: Piece) {
+    if p.pos == 0 && id == 0 { d.turn_to(p.chat); d.rewind(0) }
+    give_share(m, sh, d, id, p.chat, p.pos + p.nt)
+}
+
+/// The rows of positions before upto that a drafter reads, if it does.
+priv fn give_share(m: ds.Model, sh: ds.layer.Shared, d: ds.draft.Draft, id: u64, chat: u64, upto: u64) {
+    if !d.spec.views { return }
+    let wide = m.hp.head + m.hp.idx_head
+    let rows = upto/m.wiring[ds.layer.VIEW_ROWS].ratio
+    let lo = rows*id/sh.lanes
+    let hi = rows*(id + 1)/sh.lanes
+    if lo == hi { return }
+    let from = sh.row(chat, sh.slot[ds.layer.VIEW_ROWS], lo)*wide
+    d.give_rows(chat, lo, sh.comp[from..(from + (hi - lo)*wide)], wide, upto)
+}
+
+// Elapsed nanoseconds averaged over lanes and tokens. Wait includes
+// imbalance and descheduling. It must not be added to a slowest-lane time.
+// With --phases 2 the first line covers all calls, prompts too. A line phases_k: for every number of
+// words follows, over the passes without a prompt's words; its times are per word as well, k of them make a pass.
+priv fn phases(sh: ds.layer.Shared) needs { std.sys.Stdio } {
+    phase_line(sh, "phases:", 0, 32)
+    if sh.profile != 2 { return }
+    for k in 1..(ds.layer.MAX_T + 1) {
+        let from = 32*sh.lanes + 32*(k - 1)
+        if sh.report[from + 15].load(.Relaxed) > 0 { phase_line(sh, "phases_k: k=$k", from, 32*ds.layer.MAX_T) }
+    }
+}
+
+/// The sums of lane i are at from + i*apart.
+priv fn phase_line(sh: ds.layer.Shared, name: str, from: u64, apart: u64) needs { std.sys.Stdio } {
+    let names = ["setup","table","mix","front","kv","query","attention","out_a","out_b","router","gate_up","down","head","wait","expert_wait"]
+    let calls = sh.report[from + 15].load(.Relaxed)
+    let tokens = sh.report[from + 16].load(.Relaxed)
+    let joins = sh.report[from + 17].load(.Relaxed)
+    let line = "$name calls=$calls tokens=$tokens joins=$joins"
+    let total: u64 = 0
+    for j in 0..15 {
+        let ns: u64 = 0
+        for lane in 0..sh.lanes { ns += sh.report[from + lane*apart + j].load(.Relaxed) }
+        let avg = spread(ns,sh.lanes*tokens)
+        total += avg
+        line = "$line ${names[j]}_ns=$avg"
+    }
+    // Compression is done on lane zero and overlaps query work on other
+    // lanes. This diagnostic is already included in the elapsed times.
+    let owner = spread(sh.report[from + 18].load(.Relaxed),tokens)
+    say("$line total_ns=$total lane0_compress_ns=$owner")
+}
+
+/// What Shared.sharing holds: for words 1, 2, .. of a pass how many routed experts the words so far need,
+/// times 1000, on average; and by how much each word adds to what the first one reads.
+priv fn sharing(sh: ds.layer.Shared, first: u64, layers: u64) needs { std.sys.Stdio } {
+    for own in 0..2 {
+        let what = if own == 0 { "pass" } else { "chat" }
+        let words: Vec<u64> = []
+        let fresh: Vec<u64> = []
+        for t in 0..ds.layer.MAX_T {
+            let n: u64 = 0
+            let v: u64 = 0
+            for l in 0..layers {
+                n += sh.sharing[ds.layer.SHARED*(l*ds.layer.MAX_T + t) + 2*own].load(.Relaxed)
+                v += sh.sharing[ds.layer.SHARED*(l*ds.layer.MAX_T + t) + 2*own + 1].load(.Relaxed)
+            }
+            if n > 0 { words.push(n); fresh.push(v) }
+        }
+        let sum: u64 = 0
+        for t in 0..words.len() {
+            let more = spread(1000*fresh[t], words[t])
+            sum += more
+            say("sharing: $what word=${t + 1} passes=${words[t]/layers} new_x1000=$more distinct_x1000=$sum new_percent=${spread(100*fresh[t], ds.TOP*words[t])}")
+        }
+        if own == 1 { continue }
+        for l in 0..layers {
+            let line = "sharing: layer=${first + l} distinct_x1000="
+            let all: u64 = 0
+            for t in 0..words.len() {
+                let at = ds.layer.SHARED*(l*ds.layer.MAX_T + t)
+                all += spread(1000*sh.sharing[at + 1].load(.Relaxed), sh.sharing[at].load(.Relaxed))
+                line = "$line${if t > 0 { "," } else { "" }}$all"
+            }
+            say(line)
+        }
+    }
+}
+
+// ---- command line ----
+
+/// The value after key; the last one if it is given twice.
+priv fn opt(args: [str], key: str, other: str) -> str {
+    let found = other.clone()
+    for i in 0..args.len() { if args[i] == key && i + 1 < args.len() { found = args[i + 1].clone() } }
+    found
+}
+
+priv fn num(args: [str], key: str, other: u64) -> u64 { std.num.parse_u64(opt(args, key, "")) ?? other }
+
+priv fn list(text: str) -> Vec<u64> {
+    if text == "" { return [] }
+    [(std.num.parse_u64(s) ?? 0) for s in text.split(",")]
+}
+
+priv fn spread(total: u64, over: u64) -> u64 { if over == 0 { 0 } else { total/over } }
+
+/// A number between 0 and 1.
+priv fn share(text: str) -> Option<f32> {
+    let v = try { std.num.parse_f64(text)? } catch { _ => -1.0 }
+    if v >= 0.0 && v <= 1.0 { .Some(v.to_f32()) } else { .None }
+}
+
+/// Bytes of memory the machine has; 0: unknown.
+priv fn machine() -> u64 needs { std.sys.Fs } {
+    let raw: Vec<u8> = std.sys.Fs.read("/proc/meminfo") ?? []
+    for line in std.text.from_utf8_lossy(raw).split("\n") {
+        if !line.starts_with("MemTotal:") { continue }
+        for word in line.split(" ") { let kb = std.num.parse_u64(word) ?? 0; if kb > 0 { return kb*1024 } }
+    }
+    0
+}
+
+/// A port alone means loopback.
+priv fn address(text: str) -> Option<std.sys.SocketAddr> {
+    let port = std.num.parse_u64(text) ?? 65536
+    if port < 65536 { return .Some(std.sys.SocketAddr.localhost(port.to_u16())) }
+    try { .Some(std.sys.SocketAddr.parse(text)?) } catch { _ => .None }
+}
+
+/// The keys of a line of --runs, which are also options. label is the only one that is no list of numbers.
+priv const RUN_KEYS: [str; 19] = ["label", "tokens", "prompt", "offset", "steps", "stop", "batch", "flight", "guess",
+    "lookup", "lookup-min", "depth", "spark", "spark-min", "values", "cancel", "check", "check-all", "save"]
+
+priv fn Task.none() -> Task {
+    Task { label: "", stop: [], toks: [], prompt: 0, steps: 0, batch: 1, flight: 1, guess: [], lookup: ds.guess.Lookup.new(0, 1, 1), spark: 0, views: false, least: 0.0, digest: false, check: 0, all: false, cancel: 0 }
+}
+
+/// The run that args describe, or what is wrong with it.
+priv fn Task.of(args: [str], label: str, vocab: u64, max_pos: u64) -> std.Result<Task, str> {
+    let toks = list(opt(args, "--tokens", ""))
+    if toks.len() == 0 {
+        let offset = num(args, "--offset", 0)
+        toks = [(((i + offset)*7919 + 13) % std.num.min(vocab, 1024u64)) for i in 0..std.num.min(num(args, "--prompt", 0), max_pos)]
+    }
+    Task.with(args, label, toks, vocab, max_pos)
+}
+
+/// The same with this prompt.
+priv fn Task.with(args: [str], label: str, toks: Vec<u64>, vocab: u64, max_pos: u64) -> std.Result<Task, str> {
+    let steps = num(args, "--steps", 0)
+    let prompt = toks.len()
+    if prompt == 0 || steps == 0 || steps > max_pos || prompt + steps > max_pos { return .Err("the first stage needs a prompt and --steps that fit --max-pos") }
+    for t in toks { if t >= vocab { return .Err("prompt token $t is outside the vocabulary") } }
+    let guess = list(opt(args, "--guess", ""))
+    for t in guess { if t >= vocab { return .Err("guess $t is outside the vocabulary") } }
+    let most = num(args, "--lookup", 0)
+    let depth = num(args, "--depth", 8)
+    let views = opt(args, "--dspine-file", "") != ""
+    if views && opt(args, "--spark-file", "") != "" { return .Err("--dspine-file excludes --spark-file") }
+    let file = opt(args, if views { "--dspine-file" } else { "--spark-file" }, "")
+    let longest = if views { DSPINES } else { SPARKS }
+    let chats = num(args, "--chats", 1)
+    let check = num(args, "--check", 0)
+    let spark = num(args, "--spark", if (chats < 2 || check > 0) && file != "" && guess.len() == 0 { longest } else { 0u64 })
+    let least = share(opt(args, "--spark-min", if check > 0 { "0" } else { SPARK_MIN }))
+    if (most > 0 || spark > 0) && guess.len() > 0 { return .Err("--guess excludes --lookup and --spark") }
+    if check > CHECKS { return .Err("--check is at most $CHECKS") }
+    if spark > 0 && chats > 1 && check == 0 { return .Err("--spark works for a single chat only, or with --check") }
+    if spark > longest { return .Err("--spark is at most $longest") }
+    if least.is_none() { return .Err("--spark-min is a number from 0 to 1") }
+    if spark > 0 && file == "" { return .Err("--spark needs --spark-file") }
+    // Room for one real token and the guesses of either source.
+    let ahead = std.num.max(if most > 0 { depth } else { 0u64 }, spark)
+    .Ok(Task { label: label.clone(), stop: list(opt(args, "--stop", "")), toks: toks.clone(), prompt, steps,
+               batch: std.num.clamp(num(args, "--batch", ds.layer.MAX_T), 1u64, ds.layer.MAX_T),
+               flight: std.num.max(num(args, "--flight", ahead + 1), 1u64), guess,
+               lookup: ds.guess.Lookup.new(most, num(args, "--lookup-min", if spark > 0 { 6 } else { 2 }), depth), spark, views, least: least ?? 0.0, digest: opt(args, "--values", "") == "1", check, all: opt(args, "--check-all", "") == "1", cancel: num(args, "--cancel", 0) })
+}
+
+/// The runs of a list, one per line, as described at the top.
+priv fn runs_of(text: str, args: [str], vocab: u64, max_pos: u64) -> std.Result<Vec<Task>, str> {
+    let out: Vec<Task> = []
+    let at: u64 = 0
+    for line in text.split("\n") {
+        at += 1
+        if line.starts_with("#") { continue }
+        let mine: Vec<str> = [a.clone() for a in args]
+        let label = "${out.len() + 1}"
+        let given: u64 = 0
+        let own = false             // the line itself asks for the lookup
+        for word in line.split(" ") {
+            if word == "" || word == "\r" { continue }
+            let known = ""
+            let value = ""
+            for k in RUN_KEYS {
+                let start = "$k="
+                if word.starts_with(start) {
+                    known = k.clone()
+                    let rest = word[start.len()..word.len()]
+                    value = rest.clone()
+                }
+            }
+            if known == "" { return .Err("line $at: unknown word $word") }
+            given += 1
+            if known == "label" { if value != "" { label = value.clone() }; continue }
+            if value != "" && known != "spark-min" { for v in value.split(",") { if (std.num.parse_u64(v) ?? 0xffffffffffffffff) == 0xffffffffffffffff { return .Err("line $at: $v is not a number in $word") } } }
+            if known == "prompt" { mine.push("--tokens"); mine.push("") }      // instead of the tokens of an option
+            if known == "lookup" { own = true }
+            mine.push("--$known")
+            mine.push(value)
+        }
+        if given == 0 { continue }
+        if num(args, "--chats", 1) > 1 && !own && num(mine, "--check", 0) == 0 { mine.push("--lookup"); mine.push("0") }
+        match Task.of(mine, label, vocab, max_pos) {
+            .Ok(t) => { out.push(t) },
+            .Err(why) => { return .Err("line $at: $why") },
+        }
+    }
+    if out.len() == 0 { return .Err("no runs") }
+    .Ok(out)
+}
+
+priv const KEYS: [str; 60] = ["--layers", "--listen", "--next", "--session", "--max-pos", "--back", "--timeout",
+    "--connect-timeout", "--ready-timeout", "--step-timeout", "--prompt", "--offset", "--tokens", "--steps", "--batch", "--prefill",
+    "--flight", "--guess", "--lookup", "--lookup-min", "--depth", "--values", "--runs", "--stop", "--trap-at",
+    "--spark", "--spark-min", "--spark-file", "--dspine-file", "--spark-quant", "--markov-table", "--cancel", "--chats", "--together", "--chunk", "--window", "--wire", "--memory", "--delay", "--head", "--sampled-head", "--dense", "--experts", "--wide", "--phases", "--schedule", "--barrier", "--check", "--check-all", "--sharing", "--mix", "--phase2-dump", "--engram-bits", "--engram-cache", "--serve", "--copies", "--store", "--store-gb", "--store-min", "--store-every"]
+
+/// The drafter makes no more guesses at a time than this.
+priv const SPARKS: u64 = 5
+/// Nor DSpine2 than this.
+priv const DSPINES: u64 = 8
+/// From ring_sim.py: with stages that slow each other down a little faster than 0, else a little slower.
+priv const SPARK_MIN: str = "0.3"
+
+priv const STRIP_MB: u64 = 530
+priv const FULL_MB: u64 = 17243
+pub const USAGE: str = "usage: layer relay MODEL --layers FIRST-END --listen PORT|IP:PORT --next PORT|IP:PORT [--session N]
+           [--wide 0,1,2/3,4,5] [--phases 0|1|2]    CPUs by L3, one per lane. Timings off, single words, or all calls and then passes by their number of words
+           [--phase2-dump PATH]    P2ST v1 routing and activation statistics, all layers in one process
+           [--sharing 1]    counts the experts that the words of a pass share
+           [--schedule fixed|dynamic] [--barrier tree|normal]    wide defaults to fixed and tree
+           [--max-pos N] [--back N] [--timeout S] [--connect-timeout S] [--ready-timeout S]
+           [--dense exact|8|4|fast4|mixed|pair4|mix344] [--mix f32|bf16] [--experts exact|fast[,shared8][,routed3][,skip=SHARE][,most=COUNT]]
+           [--engram-bits 8|4] [--engram-cache GB]    engram_kv in 4 bits; its results kept in memory by n-gram, in BF16
+           [--head full|short|check] [--chats N] [--together N] [--wire f32|bf16] [--memory GB]   N runs at once, up to N of their steps in one go
+           [--sampled-head full|short]    with temp: all logits, the default, or, with --head short or check and for runs with top_p=1, only rows
+                                          whose bound is high enough. No proof holds for the bounds: short can miss tokens, also likely ones
+  the stage with layer 0 also: --prompt LENGTH [--offset N] | --tokens A,B,.. | --runs FILE  --steps N [--stop A,B,..]
+           [--batch N] [--chunk N] [--window S] [--flight N] [--cancel N] [--guess A,B,..] [--values 1] [--step-timeout S]
+           [--lookup N [--lookup-min N] [--depth N]]  guess from repeated n-grams of up to N tokens
+           [--spark-file DRAFTER.gguf|fake:FILE [--spark N] [--spark-min SHARE]]  up to N guesses at a time (default $SPARKS, 0: none) from the
+           drafter in FILE, each of at least this confidence, 0 to 1 (default $SPARK_MIN); with --lookup, only n-grams of --lookup-min (then 6) tokens go before it
+           [--dspine-file DRAFTER.gguf]    a DSpine2 drafter instead: --spark up to, and by default, $DSPINES; the last stage has to start at layer 20 or before
+           [--spark-quant bf16|fast4|fast4_r3]    the drafter's matrices as in FILE, or most of them in 4 bits, or besides its routed experts in 3
+           [--markov-table off|strip|full]    bounds of the drafter's Markov head in memory, for the same guesses from fewer rows: $STRIP_MB MB, or $FULL_MB MB
+           [--check N [--check-all 1]]  one process with all layers: up to N guesses in one pass with the real token; as many as pay, or all
+           [--serve 1 [--copies N]]  one process with all layers: runs come from standard input, one line each, and go on where the last one of
+           their chat had the same text (serve.blood); copies of its rings per chat to go back to (default 6)
+           [--store DIR [--store-gb N] [--store-min N] [--store-every N]]  with --serve: keep what was read in DIR, up to N GB (default 64), for runs of
+           the same text in any chat, now or after a restart (store.blood): prompts of N new tokens (default 1024), and long ones every N (default 16384)
+           [--prefill N]    one process with all layers: a prompt goes in steps of N tokens, or while other chats generate of --chunk
+  --runs: one run per line, --chats of them at a time: [label=NAME] tokens=A,B,.. | prompt=LENGTH  [KEY=VALUE for the options above]"
+
+/// layer relay ...: one stage. args are those after "relay".
+pub fn main(args: [str]) -> u8 needs { ds.pin.Placement, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.sys.Process } fails { std.sys.IoError } {
+    if args.len() < 2 { say(USAGE); return 2 }
+    for i in 1..args.len() {
+        if i % 2 == 0 { continue }
+        let known = false
+        for k in KEYS { if args[i] == k { known = true } }
+        if !known || i + 1 == args.len() { say("unknown or incomplete option ${args[i]}\n$USAGE"); return 2 }
+    }
+    let range = [(std.num.parse_u64(s) ?? 9999) for s in opt(args, "--layers", "").split("-")]
+    if range.len() != 2 { say(USAGE); return 2 }
+    let first = range[0]
+    let last = range[1]
+    let listen_at = address(opt(args, "--listen", ""))
+    let next_at = address(opt(args, "--next", ""))
+    if listen_at.is_none() || next_at.is_none() { say("--listen and --next need a port or an IP:PORT\n$USAGE"); return 2 }
+    let listen = listen_at ?? std.sys.SocketAddr.localhost(0)
+    let next = next_at ?? std.sys.SocketAddr.localhost(0)
+    let plain = ds.Want { weights: false, embd: true, head_out: true, raw: false }
+    if last == 0 { say("bad model: layer range"); return 1 }
+    let views = first == 0 && opt(args, "--dspine-file", "") != ""
+    let draft_file = if first == 0 { opt(args, if views { "--dspine-file" } else { "--spark-file" }, "") } else { "" }
+    let shares = draft_file != "" && (views || !draft_file.starts_with("fake:"))       // the drafter uses the output matrix
+    let spark_options = try { ds.spark.Options.parse(opt(args, "--markov-table", "off"), opt(args, "--spark-quant", "bf16"))? } catch {
+        ds.BadModel { what } => { say("bad --markov-table or --spark-quant: $what"); return 2 },
+    }
+    let expert_name = opt(args,"--experts","exact")
+    if expert_name == "" { say("bad --experts"); return 2 }
+    let dense_name = opt(args,"--dense","exact")
+    let dense = ds.dense_choice(dense_name)
+    if dense == 0xffffffffu32 { say("bad --dense"); return 2 }
+    let mix = opt(args,"--mix","f32")
+    if mix=="bf16" { dense = ds.dense_mode(args[0],dense) | ds.MIX_BF }
+    else if mix!="f32" { say("bad --mix"); return 2 }
+    let engram_bits = opt(args,"--engram-bits","8")
+    let engram_gb = std.num.parse_u64(opt(args,"--engram-cache","0")) ?? 99999
+    if engram_bits != "8" && engram_bits != "4" { say("--engram-bits is 8 or 4"); return 2 }
+    if engram_gb > 4096 { say("--engram-cache is a number of GB"); return 2 }
+    if engram_bits == "4" { dense = ds.dense_mode(args[0],dense) | ds.ENGRAM_4 }
+    if engram_gb > 0 { dense = ds.dense_mode(args[0],dense) | ds.ENGRAM_SPLIT }
+    let head_name = opt(args,"--head","full")
+    let head_mode = if head_name == "full" { ds.quick.FULL } else if head_name == "short" { ds.quick.SHORT }
+                    else if head_name == "check" { ds.quick.CHECK } else { say("bad --head"); return 2 }
+    let draw_name = opt(args,"--sampled-head","full")
+    if draw_name != "short" && draw_name != "full" { say("--sampled-head is short or full"); return 2 }
+    let draw = draw_name == "short"
+    if head_mode == ds.quick.SHORT && !(std.cpu.has_avx512_vbmi() && std.cpu.has_avx512_vnni() && std.cpu.has_avx512_bf16()) {
+        say("--head short requires AVX-512 VBMI, VNNI and BF16")
+        return 2
+    }
+    let ex = try { ds.load.pick(expert_name)? } catch {
+        ds.BadModel { what } => { say("bad --experts: $what"); return 2 },
+    }
+    let heads = try { ds.Model.configured(args[0], first, last, plain, shares, head_mode, expert_name, dense)? } catch {
+        ds.BadModel { what } => { say("bad model: $what"); return 1 },
+        std.sys.IoError { .. } => { say("cannot read model"); return 1 },
+    }
+    let hp = heads.hp
+    let max_pos = num(args, "--max-pos", 4096)
+    let back = num(args, "--back", 32)
+    let chats = num(args, "--chats", 1)
+    if chats == 0 || chats > 4096 { say("--chats is a number from 1 to 4096"); return 2 }
+    let together = std.num.clamp(num(args, "--together", ds.plan.together(chats, last == hp.layers)), 1u64, ds.layer.MAX_T)
+    let wires_as = opt(args, "--wire", "f32")
+    if wires_as != "f32" && wires_as != "bf16" { say("--wire is f32 or bf16"); return 2 }
+    let slow = [(std.num.parse_u64(v) ?? 0)*1000 for v in opt(args, "--delay", "0").split(":")]
+    if slow.len() == 1 { slow.push(slow[0]) }
+    if slow.len() == 2 { slow.push(0) }
+    slow[2] = std.num.min(slow[2]/1000, 100u64)
+    let tasks: Vec<Task> = []
+    let serve = num(args, "--serve", 0) > 0
+    let copies = if serve { num(args, "--copies", 6) } else { 0u64 }
+    let store = opt(args, "--store", "")
+    let store_gb = try { std.num.parse_f64(opt(args, "--store-gb", "64"))? } catch { _ => -1.0 }
+    if store != "" && (!serve || copies == 0) { say("--store needs --serve and --copies"); return 2 }
+    if !(store_gb > 0.0 && store_gb <= 65536.0) { say("--store-gb is a number of GB"); return 2 }
+    let wants: Vec<Task> = []       // for the drafter; with --serve one that stands for all
+    if serve {
+        if first != 0 || last != hp.layers { say("--serve needs one process with all layers"); return 2 }
+        if draft_file.starts_with("fake:") { say("--serve needs a real drafter"); return 2 }
+        if copies > 1024 { say("--copies is at most 1024"); return 2 }
+        for k in ["--runs", "--window", "--phase2-dump", "--tokens", "--prompt", "--guess", "--cancel"] { if opt(args, k, "") != "" { say("--serve excludes $k"); return 2 } }
+        let most: Vec<str> = [a.clone() for a in args]
+        for word in ["--steps", "1"] { most.push(word.clone()) }
+        match Task.with(most, "", [0], hp.vocab, max_pos) {
+            .Ok(t) => { wants.push(t) },
+            .Err(why) => { say(why); return 2 },
+        }
+    } else if first == 0 {
+        let file = opt(args, "--runs", "")
+        if file != "" {
+            let raw: Vec<u8> = std.sys.Fs.read(file) ?? []
+            match runs_of(std.text.from_utf8_lossy(raw), args, hp.vocab, max_pos) {
+                .Ok(v) => { tasks = v },
+                .Err(why) => { say("--runs $file: $why"); return 2 },
+            }
+        } else {
+            match Task.of(args, "", hp.vocab, max_pos) {
+                .Ok(t) => { tasks.push(t) },
+                .Err(why) => { say(why); return 2 },
+            }
+        }
+    }
+    let most: u64 = 0           // guesses in one pass
+    if !serve { wants = [t.clone() for t in tasks] }
+    for t in wants { most = std.num.max(most, t.check) }
+    let dump_path = opt(args,"--phase2-dump","")
+    let codes: Vec<bool> = []
+    if dump_path != "" {
+        if first != 0 || last != hp.layers { say("--phase2-dump needs one process with all layers"); return 2 }
+        for task in tasks { codes.push(task.label.contains("code") || task.label.contains("python")) }
+    }
+    let checks = most > 0
+    if checks && (first != 0 || last != hp.layers) { say("--check needs one process with all layers"); return 2 }
+    if checks && chats > 8 { say("--check supports at most 8 chats"); return 2 }
+    let gather = first == 0 && last == hp.layers && chats > 1 && !checks
+    let prefill = num(args, "--prefill", 0)
+    if prefill > 0 && (first != 0 || last != hp.layers || codes.len() > 0) { say("--prefill needs one process with all layers, and no --phase2-dump"); return 2 }
+    if prefill > 0 && (prefill <= ds.layer.MAX_T || prefill > 65536) { say("--prefill is a number from ${ds.layer.MAX_T + 1} to 65536"); return 2 }
+    let rows = std.num.max(together, std.num.min(together*(most + 1), ds.layer.MAX_T))       // tokens the output head may run on in one go
+    let ip = listen.ip().text()
+    if !ip.starts_with("127.") && ip != "::1" {
+        say("warning: $ip is not loopback. The relay has no authentication and no encryption: anyone who reaches this port can read and change the run")
+    }
+    // Before anything is loaded: does it fit?
+    let lanes = std.tasks.Tasks.width()
+    let layout = opt(args,"--wide","")
+    let schedule = opt(args,"--schedule",if layout == "" { "dynamic" } else { "fixed" })
+    let barrier = opt(args,"--barrier",if layout == "" { "normal" } else { "tree" })
+    let profile = std.num.parse_u64(opt(args,"--phases","0")) ?? 3
+    if profile > 2 || (schedule != "dynamic" && schedule != "fixed") || (barrier != "tree" && barrier != "normal") {
+        say(USAGE); return 2
+    }
+    let tree = experts.Tree.parse(layout,lanes,schedule == "fixed",barrier == "tree")
+    if (layout != "" || schedule == "fixed" || barrier == "tree") && tree.cpus.len() != lanes {
+        say("--wide needs $lanes distinct CPU numbers in 0..1023, comma-separated within L3 groups and / between groups")
+        return 2
+    }
+    let history = if serve { ds.layer.MAX_T + back } else { 0u64 }
+    let per_chat = ds.layer.chat_bytes(heads, lanes, max_pos, back)
+    let estimate = heads.held - (last-first)*ds.load.experts_size(hp) + (last-first)*ds.load.experts_size_for(hp,ex)
+    let need = estimate + std.num.max(ds.layer.buffers(heads, lanes, max_pos, back, chats, rows), ds.load.experts_extra(hp, lanes))
+    if views { need += (try { std.sys.Fs.stat(draft_file)?.len } catch { _ => 0 }) + ds.dspine.kept(hp, max_pos, chats) }
+    else if draft_file != "" && !draft_file.starts_with("fake:") {
+        need += (try { std.sys.Fs.stat(draft_file)?.len } catch { _ => 0 }) + spark_options.bytes(hp.vocab)
+    }
+    need += chats*copies*(ds.layer.held_bytes(heads, back) + (if draft_file != "" { (hp.window + history)*(if views { ds.layer.view_bytes(hp) } else { ds.layer.tap_bytes(hp) }) } else { 0u64 }))
+    if draft_file != "" { need += chats*history*(if views { 14*hp.n + 18*hp.head + 8*hp.idx_top } else { ds.layer.tap_bytes(hp) + 12*hp.head }) }
+    if prefill > 0 { need += ds.layer.prefill_bytes(hp, lanes, prefill, if draft_file == "" { 0 } else { std.num.min(prefill, 512u64) }, if views { ds.layer.WANT_VIEW } else { 0u32 }, max_pos, expert_name == "exact") }
+    if store != "" { need += 4*ds.layer.held_bytes(heads, back) + (64u64 << 20) }
+    let engrams: u64 = 0
+    for l in heads.layers { if l.engram >= 0 { engrams += 1 } }
+    if engrams > 0 { need += engram_gb << 30 }
+    let room = num(args, "--memory", 0) << 30
+    if room == 0 { room = machine(); room -= std.num.min(room, 1u64 << 30) }
+    say("stage $first-$last: $chats chats of ${per_chat/1024} KB, weights ${estimate/1024} KB, ${need/1024} KB in all")
+    if room > 0 && need > room {
+        let fixed = need - std.num.min(need, chats*per_chat)
+        say("stage $first-$last: error: $chats chats need ${need/1024} KB of memory, but there are ${room/1024} KB; that is enough for ${if room > fixed { (room - fixed)/per_chat } else { 0u64 }} chats of --max-pos $max_pos")
+        return 1
+    }
+    say("stage $first-$last: reads parts ${heads.need} of ${heads.files.len()}")
+    let t1 = std.perf.now_ns()
+    let marks = try { ds.marks(args[0], heads)? } catch {
+        ds.BadModel { what } => { say("bad model: $what"); return 1 },
+        std.sys.IoError { .. } => { say("cannot read model"); return 1 },
+    }
+    let blank: u64 = 0
+    let example = ""
+    for l in 0..(last - first) {
+        for s in 0..ds.T_COUNT {
+            if heads.layers[l].t[s].len <= 65536 || marks[(first + l)*ds.T_COUNT + s] != 0 { continue }
+            if blank == 0 { example = ds.slot_name(first + l, s) }
+            blank += 1
+        }
+        let e = heads.layers[l].engram
+        if e >= 0 && marks[marks.len() - heads.engram_all.len() + e.to_u64()] == 0 {
+            if blank == 0 { example = "the Engram table" }
+            blank += 1
+        }
+    }
+    if blank > 0 { say("stage $first-$last: warning: $blank large tensors of its layers seem to be all zeros, the first is $example; were the files fetched completely?") }
+    say("stage $first-$last: sampled the weights in ${(std.perf.now_ns() - t1)/MS} ms")
+    let far: u64 = 0
+    for l in heads.engram_all { far = std.num.max(far, l + 1) }
+    let cross = ds.hop.Plan.new(heads, first)
+    cross.half = wires_as == "bf16"
+    let conf = Conf {
+        kernels: [(ds.dense_mode(args[0],dense) & ~ds.ENGRAM_SPLIT).to_u64(), head_mode, ex[0], ex[1], ex[2], ex[3]],
+        far, chats, checks, gather, prefill, chunk: std.num.max(num(args, "--chunk", 8), 1u64), window: num(args, "--window", 0)*SEC,
+        run: ds.wire.Run { print: heads.print, session: num(args, "--session", 0), layers: hp.layers, first, last, max_pos, keep: ds.layer.MAX_T + back },
+        vocab: hp.vocab, marks, into: cross, listen, next, heads: heads.clone(),
+        timeout: std.num.max(num(args, "--timeout", 20), 1u64)*SEC, connect: num(args, "--connect-timeout", 60)*SEC,
+        ready: num(args, "--ready-timeout", 3600)*SEC, step: num(args, "--step-timeout", 120)*SEC,
+        serve, copies, args: if serve { [a.clone() for a in args] } else { [] }, most: if serve { [wants[0].check, wants[0].spark] } else { [0u64, 0] },
+    }
+    let index = ds.store.Index.none()
+    if store != "" {
+        let id = ds.store.identity(heads.print, conf.marks, [conf.kernels[0], ex[0], ex[1], ex[2], ex[3], hp.window, conf.run.keep])
+        let why = index.open(store, (store_gb*1073741824.0).to_u64(), num(args, "--store-every", 16384), id)
+        if why != "" { say("prefix store: off: $why") }
+    }
+    let on = index.on()
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(T_WAKE)?
+    let desk = ds.store.Desk.new(move index, chats)
+    let saves = std.sync.Channel.new<ds.store.Save>(1)
+    let loads = std.sync.Channel.unbounded<ds.store.Load>()
+    let loaded_ones = std.sync.Channel.unbounded<ds.store.Loaded>()
+    let answers = loaded_ones.sink()
+    let front = ds.store.Front.new(desk.share(), loads.sink(), move loaded_ones, on, std.num.max(num(args, "--store-min", 1024), 1u64), num(args, "--store-every", 16384))
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let outs = std.sync.Channel.unbounded<Job>()
+    let done = outs.sink()
+    let asks = std.sync.Channel.unbounded<ds.serve.Ask>()
+    let feed = ds.serve.Feed.new(asks.sink(), waker.share(), RUN_KEYS)
+    // The sockets come first: the neighbours find each other, and hear from this stage, while it loads.
+    let urgent = std.sync.Shared.new_atomic<u64>(0)
+    let wires = Wires { conf, tasks, jobs: jobs.sink(), outs: move outs, poller, urgent: urgent.share(), asks: move asks, front: move front }
+    // Before the threads, as it begins with a copy of this process.
+    let words = ds.words.Watch.open(wires.conf.run, wires.conf.next)
+    let started = provide { std.sys.Threads.Live } {
+        std.sys.Thread.spawn(move wires, { move w => network(move w) })
+    }
+    let net = match move started {
+        .Ok(t) => t,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Wires { jobs: j, outs: o, urgent: u, asks: a, front: f, .. } = move arg
+            f.release()
+            desk.release()
+            std.sync.Channel.release(move saves)
+            std.sync.Channel.release(move loads)
+            std.sync.Sink.release(move answers)
+            std.sync.Channel.release(move a)
+            feed.drop()
+            std.sync.Shared.release_atomic(move u)
+            std.sync.Shared.release_atomic(move urgent)
+            std.sync.Sink.release(move j)
+            std.sync.Channel.release(move o)
+            std.sync.Sink.release(move done)
+            std.sync.Channel.release(move jobs)
+            std.sys.Waker.release(move waker)
+            words.close(false)
+            say("cannot start the network thread")
+            std.sys.Process.exit(1)
+            return 1
+        },
+    }
+    let reader: Vec<std.sys.Thread<()>> = []
+    if serve {
+        match provide { std.sys.Threads.Live } { std.sys.Thread.spawn(move feed, { move f => ds.serve.listen(move f) }) } {
+            .Ok(t) => { reader.push(move t) },
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                arg.drop()
+                say("cannot start the thread that reads standard input")
+                std.sys.Process.exit(1)
+            },
+        }
+    } else { feed.drop() }
+    let t0 = std.perf.now_ns()
+    let want = ds.Want { weights: true, embd: true, head_out: true, raw: false }
+    let m = try { ds.Model.configured(args[0], first, last, want, shares, head_mode, expert_name, dense)? } catch {
+        ds.BadModel { what } => {
+            say("stage $first-$last: error: cannot load the layers: $what")
+            std.sys.Process.exit(1)
+            heads
+        },
+        std.sys.IoError { .. } => {
+            say("stage $first-$last: error: cannot read the model")
+            std.sys.Process.exit(1)
+            heads
+        },
+    }
+    let drafter = Drafter { real: [], fake: [] }
+    if draft_file != "" {
+        let t2 = std.perf.now_ns()
+        let why = try { drafter = Drafter.open(draft_file, views, m, lanes, max_pos, history, chats, wants, spark_options, experts.Tree.parse(layout, lanes, schedule == "fixed", barrier == "tree"))?; "" } catch {
+            ds.BadModel { what } => what,
+            std.sys.IoError { .. } => "it cannot be read",
+        }
+        if why != "" {
+            say("stage $first-$last: error: cannot load the drafter $draft_file: $why")
+            std.sys.Process.exit(1)
+        }
+        if drafter.real.len() > 0 { say("stage $first-$last: loaded the drafter, ${drafter.real[0].held/1024} KB in memory, in ${(std.perf.now_ns() - t2)/MS} ms") }
+    }
+    let loaded = ds.run.peak_kb()
+    let sh = ds.layer.Shared.with_chats(m, lanes, max_pos, back, chats, rows)
+    sh.tree = move tree
+    sh.cache = ds.grams.Cache.open(engram_gb << 30, engrams, ds.layer.MAX_T, hp.gram - 1, (ds.HC + 1)*hp.n)
+    if sh.cache.on() { say("stage $first-$last: Engram cache of ${sh.cache.entries()} n-grams, ${sh.cache.size()/1024} KB") }
+    sh.profile = profile
+    if profile > 0 { sh.report = [std.sync.Atomic.new<u64>(0) for i in 0..(32*lanes*(if profile == 2 { 1 + ds.layer.MAX_T } else { 1 }))] }
+    if num(args, "--sharing", 0) > 0 { sh.sharing = [std.sync.Atomic.new<u64>(0) for i in 0..(ds.layer.SHARED*(last - first)*ds.layer.MAX_T)] }
+    if layout != "" { say("wide: cpus=$layout schedule=$schedule barrier=$barrier") }
+    let into = ds.hop.Plan.new(m, first)
+    let onto = ds.hop.Plan.new(m, last)
+    into.half = wires_as == "bf16"
+    onto.half = into.half
+    // Steps, or token and depth of a draft and the states of a whole batch, which as views take more.
+    let room = std.num.max(into.limit() + together*into.most(max_pos), if views { 16 + ds.layer.MAX_T*ds.layer.view_bytes(hp) } else { 64u64 })
+    // A resumed turn may rewind within a snapshot (e.g. dropped thoughts).
+    // Keep the drafter's rollback margin as well as its attention window.
+    let tail = if drafter.real.len() > 0 { drafter.real[0].reach() + history } else if drafter.fake.len() > 0 { prefill } else { 0 }
+    let long: Vec<ds.layer.Prefill> = []
+    if prefill > 0 { long.push(ds.layer.Prefill.new(m, lanes, prefill, tail, if views { ds.layer.WANT_VIEW } else { 0u32 })) }
+    if prefill > 0 { room = std.num.max(room, std.num.max(4*prefill, 16 + long[0].tail*ds.layer.state_bytes(hp, if views { ds.layer.WANT_VIEW } else { 0u32 }))) }
+    let slot = Slot { what: [std.sync.Atomic.new<u64>(0) for i in 0..(2 + PER*together)], words: [std.sync.Atomic.new<u32>(0) for i in 0..(room/4 + 1)] }
+    say("stage $first-$last: loaded ${m.owned/1024} KB of tensors (${m.held/1024} KB in memory) in ${(std.perf.now_ns() - t0)/MS} ms, peak memory $loaded KB, buffers ${ds.layer.buffers(m, lanes, max_pos, back, chats, rows)/1024} KB, $lanes lanes")
+    if last < hp.layers { say("stage $first-$last: at position ${max_pos - 1} a token's state takes ${onto.size(max_pos - 1, 1)} bytes") }
+    let trap_at = num(args, "--trap-at", 0xffffffffffffffff)
+    let ids = [i for i in 0..lanes]
+    let shape = ds.store.Shape.new(m, sh, [0, 0, 0, 0])
+    if on && drafter.real.len() > 0 {
+        let h = ds.spark.Held.new()
+        drafter.real[0].turn_to(0)
+        drafter.real[0].save(mut h)
+        shape.draft = [if views { 2 } else { 1u64 }, h.state.len(), h.win.len(), h.index.len()]
+    }
+    let saver_back = ds.store.Back.new(desk.share(), saves.sink(), shape.ratios)
+    // The threads of the store reach the rows too.
+    let all = std.sync.Shared.new(move sh)
+    let crew = provide { std.sys.Threads.Live } { ds.store.start(on, all, shape, move desk, move saves, move loads, move answers, waker) }
+    let works = all.with({ sh => std.tasks.par_map(ids.view_of(), |id: u64| -> Completed { lane(m, codes, sh, into, onto, slot, id, trap_at, slow, together, checks, gather, draw, chats*copies, jobs, done, waker, drafter, urgent, long, saver_back) }) })
+    saver_back.release()
+    let st = std.sys.Thread.join(move net)
+    for t in move reader { std.sys.Thread.join(move t) }       // it ended before the runs did
+    for t in move crew { std.sys.Thread.join(move t) }         // the last saves end here
+    std.sync.Sink.release(move done)
+    std.sync.Channel.release(move jobs)
+    std.sync.Shared.release_atomic(move urgent)
+    std.sys.Waker.release(move waker)
+    if profile > 0 { all.with({ sh => phases(sh) }) }
+    all.with({ sh => { if sh.sharing.len() > 0 { sharing(sh, first, last - first) } } })
+    if drafter.real.len() > 0 {
+        if profile > 0 && views { say(drafter.real[0].phase_report(m)) }
+        let a = drafter.real[0].tally(m)
+        if a.drafts > 0 {
+            say("drafts: drafts=${a.drafts} guesses=${a.guesses} states=${a.states} bytes_per_draft=${a.bytes/a.drafts} experts_x1000=${1000*a.experts/a.drafts} head_rows=${a.rows/a.drafts} head_strips=${a.strips/a.drafts} biases=${a.biases/a.drafts}")
+            if m.head == ds.quick.CHECK { say("draft head check: ${a.wrong} of ${a.guesses} guesses are not those of the whole matrix") }
+        }
+    }
+    let w = works[0].work
+    say("stage $first-$last: ${w.text(Work.none())}; peak memory ${ds.run.peak_kb()} KB")
+    if last < hp.layers {
+        say("stage $first-$last: sent ${spread(st.step_bytes, st.steps)} bytes per one-token step, ${spread(st.batch_bytes, st.batch_tokens)} per token in batches, largest message ${st.largest}")
+    }
+    let read: u64 = 0
+    for a in works { read += a.work.rows }
+    if read > 0 || st.ahead > 0 { say("stage $first-$last: read $read Engram rows of ${2*hp.row_width} bytes, asked for ${st.ahead} ahead") }
+    all.with({ sh => {
+    if sh.cache.on() {
+        let c = sh.cache
+        say("stage $first-$last: engram_hits=${c.count(ds.grams.HITS)}/${c.count(ds.grams.LOOKUPS)} passes=${c.count(ds.grams.PASS)} cached=${c.count(ds.grams.FILLED)}/${c.entries()} engram_kv_bytes=${c.count(ds.grams.READ)}")
+    }
+    } })
+    std.sync.Shared.release(move all)
+    words.close(true)
+    if dump_path != "" {
+        if works[0].capture.overflow { say("--phase2-dump exceeds the 50 MB limit"); return 1 }
+        let captures = [std.mem.replace(mut works[i].capture, ds.p2.Capture.off()) for i in 0..works.len()]
+        ds.p2.write(dump_path,hp,codes.len(),captures)?
+    }
+    0
+}

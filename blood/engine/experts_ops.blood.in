@@ -1,0 +1,71 @@
+namespace experts;
+
+@target_feature(x86: "avx512_vbmi")
+@overflow(wrap)
+priv fn verify_ops() {
+    let a = [0.0f32;16]
+    let b = [0.0f64;8]
+    let raw = [0u8;65]
+    for i in 0..16 {
+        a[i] = std.f32.from_bits(0x3f800001+i.to_u32())
+        std.bytes.store_u32_le_slice(mut raw,1+4*i,(2.0f32-a[i]).to_bits())
+    }
+    let fp = std.simd.f32x16.fma(std.simd.f32x16.from_array(a),std.simd.f32x16.load(raw,1),std.simd.f32x16.splat(-1.0))
+    let got = std.simd.f32x16.to_array(fp)
+    for i in 0..16 { assert got[i].to_bits()==std.f32.fma(a[i],2.0f32-a[i],-1.0).to_bits() }
+    for i in 0..8 {
+        b[i] = std.f64.from_bits(0x3ff0000000000001+i)
+        std.bytes.store_u64_le_slice(mut raw,1+8*i,(2.0f64-b[i]).to_bits())
+    }
+    let dp = std.simd.f64x8.fma(std.simd.f64x8.load_slice(b,0),std.simd.f64x8.load(raw,1),std.simd.f64x8.splat(-1.0))
+    let result = std.simd.f64x8.to_array(dp)
+    for i in 0..8 { assert result[i].to_bits()==std.f64.fma(b[i],2.0f64-b[i],-1.0).to_bits() }
+    // Every FP8 code as 1920*h + 8*m plus what note_rare would list, both signs.
+    for group in 0..4 {
+        let codes = [0u8;64]
+        for j in 0..64 { codes[j]=(group*64+j).to_u8() }
+        let raw_codes = std.simd.u8x64.from_array(codes)
+        let zero = std.simd.u8x64.splat(0)
+        let high = std.simd.u8x64.perm2(high0(),raw_codes,high1())
+        let mid = std.simd.u8x64.perm2(mid0(),raw_codes,mid1())
+        if group>=2 { high = zero-high; mid = zero-mid }
+        let hi = std.simd.u8x64.to_array(high)
+        let mi = std.simd.u8x64.to_array(mid)
+        for j in 0..64 {
+            if (codes[j]&127)==127 { continue }
+            let u = units(codes[j].to_u32())
+            let low = (((if u<0 { -u } else { u })+4)&7)-4
+            let left = if u<0 { -low } else { low }
+            assert u==1920*(hi[j].to_i32()-128)+8*(mi[j].to_i32()-128)+left
+        }
+    }
+    // load_ahead is a load, also where the hint points past the end of the slice.
+    let bytes = [0u8;64]
+    for j in 0..64 { bytes[j]=(j*37%251).to_u8() }
+    let same = std.simd.u8x64.to_array(std.simd.u8x64.load_ahead(bytes,0))
+    for j in 0..64 { assert same[j]==bytes[j] }
+}
+
+// Compare before BF16 rounding can hide a one-bit difference.
+priv fn verify_numbers(data: [u8]) {
+    let x = [0u16;32]
+    let q = [0i32;32]
+    let sc = [0.0f32;1]
+    let p: u64 = 0
+    for group in 0..2048 {
+        if (group&1020)!=1020 {
+            for j in 0..32 { x[j]=(group*32+j).to_u16() }
+            quant(x,mut q,mut sc)
+            assert sc[0].to_bits()==std.bytes.load_u32_le(data,p)
+            p += 4
+            for j in 0..32 {
+                let v = widen(x[j])
+                let g = if v>10.0 { 10.0f32 } else { v }
+                assert silu(g).to_bits()==std.bytes.load_u32_le(data,p)
+                assert q[j].to_f32().to_bits()==std.bytes.load_u32_le(data,p+4)
+                p += 8
+            }
+        }
+    }
+    assert p==data.len()
+}

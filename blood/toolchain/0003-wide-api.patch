@@ -1,0 +1,90 @@
+diff --git a/std/cpu.blood b/std/cpu.blood
+index bb0c93d..80378df 100644
+--- a/std/cpu.blood
++++ b/std/cpu.blood
+@@ -43,3 +43,6 @@ pub fn has_avx512_vbmi2() -> bool {
+ pub fn has_avx512_bitalg() -> bool {
+     cpu_has(AVX512_V4 | AVX512_BITALG)
+ }
++
++pub fn has_avx512_vbmi() -> bool { cpu_has(AVX512_V4 | 16u16) }
++pub fn has_avx512_bf16() -> bool { cpu_has(AVX512_V4 | 32u16) }
+diff --git a/std/simd.blood b/std/simd.blood
+index 6601537..8239e88 100644
+--- a/std/simd.blood
++++ b/std/simd.blood
+@@ -1485,3 +1485,10 @@ pub fn std.simd.f16x2.reduce_add(v: simd<f16, 2>) -> f16 = @intrinsic("simd_redu
+ /// Packed single-precision accumulators for 512-bit dot products.
+ pub fn std.simd.f32x16.splat(x: f32) -> simd<f32, 16> = @intrinsic("simd_splat");
+ pub fn std.simd.f32x16.to_array(v: simd<f32, 16>) -> [f32; 16] = @intrinsic("simd_to_array");
++
++/// Low seven bits index the concatenation of lo and hi. Requires AVX512VBMI.
++pub fn std.simd.u8x64.perm2(lo: simd<u8, 64>, index: simd<u8, 64>, hi: simd<u8, 64>) -> simd<u8, 64> = @intrinsic("simd_perm2");
++
++/// Each four bytes contain two little-endian BF16 values. Accumulate high
++/// first with round-to-nearest-even and DAZ/FTZ. Requires AVX512BF16.
++pub fn std.simd.f32x16.bfdot(acc: simd<f32, 16>, a: simd<u8, 64>, b: simd<u8, 64>) -> simd<f32, 16> = @intrinsic("simd_bfdot");
+diff --git a/std/simd_tests.blood b/std/simd_tests.blood
+index fd296c1..081497d 100644
+--- a/std/simd_tests.blood
++++ b/std/simd_tests.blood
+@@ -2437,3 +2437,59 @@ test "wide accumulators preserve signed zero and subnormals" {
+         for x in std.simd.f32x16.to_array(v) { assert x.to_bits() == bits }
+     }
+ }
++
++@target_feature(x86: "avx512_vbmi")
++priv fn wide_lookup(lo: simd<u8, 64>, idx: simd<u8, 64>, hi: simd<u8, 64>) -> simd<u8, 64> {
++    std.simd.u8x64.perm2(lo,idx,hi)
++}
++
++test "wide permute matches all 256 byte indices" {
++    if std.cpu.has_avx512_vbmi() {
++        let table = [0u8; 128]
++        for j in 0..128 { table[j] = (255-j).to_u8() }
++        for k in 0..4 {
++            let idx = [0u8; 64]
++            for j in 0..64 { idx[j] = (k*64+j).to_u8() }
++            let v = wide_lookup(std.simd.u8x64.load(table,0),std.simd.u8x64.from_array(idx),std.simd.u8x64.load(table,64))
++            for j in 0..64 { assert v.lane(j) == table[idx[j].to_u64() & 127] }
++        }
++    }
++}
++
++@target_feature(x86: "avx512_bf16")
++priv fn wide_dot(acc: f32, a: simd<u8, 64>, b: simd<u8, 64>) -> [f32; 16] {
++    std.simd.f32x16.to_array(std.simd.f32x16.bfdot(std.simd.f32x16.splat(acc),a,b))
++}
++
++priv fn wide_flush(x: f32) -> f32 {
++    if (x.to_bits() & 0x7f800000) == 0 { std.f32.from_bits(x.to_bits() & 0x80000000) } else { x }
++}
++
++test "wide BF16 dot matches high-first scalar FMA, ties, signed zeros and denormals" {
++    if std.cpu.has_avx512_bf16() {
++        let bits = [0u16,0x8000,1,0x807f,0x0080,0x8080,0x3f00,0x3f80,
++                    0xbf80,0x4b80,0xcb80,0x3380,0x3f81,0x3fff,0x4000,0x3e80]
++        for k in 0..16 {
++            let a = [0u8; 64]
++            let b = [0u8; 64]
++            for j in 0..32 {
++                std.bytes.store_u16_le_slice(mut a,2*j,bits[(j+k)%16])
++                std.bytes.store_u16_le_slice(mut b,2*j,bits[(j/2+3*k)%16])
++            }
++            for raw in [0u32,0x80000000,1,0x807fffff,0x3f800000,0x3f800001,0x4b800000] {
++                let acc = std.f32.from_bits(raw)
++                let got = wide_dot(acc,std.simd.u8x64.from_array(a),std.simd.u8x64.from_array(b))
++                for i in 0..16 {
++                    let want = wide_flush(acc)
++                    for h in 0..2 {
++                        let j = 4*i+2*(1-h)
++                        let x = wide_flush(std.f32.from_bits(std.bytes.load_u16_le(a,j).to_u32() << 16))
++                        let y = wide_flush(std.f32.from_bits(std.bytes.load_u16_le(b,j).to_u32() << 16))
++                        want = wide_flush(std.f32.fma(x,y,want))
++                    }
++                    assert got[i].to_bits() == want.to_bits()
++                }
++            }
++        }
++    }
++}

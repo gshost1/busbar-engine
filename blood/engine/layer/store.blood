@@ -1,0 +1,1086 @@
+namespace ds.store;
+
+// The prefix store of layer relay --serve 1: what the engine worked out for a text, on disk, so that no text is read
+// twice: not in the next turn, not in another chat, not after a restart, and not on another machine that got the
+// directory. relay.blood and serve.blood say how a chat goes on from what is in memory; this file adds the directory.
+//
+// What a prefix is. The state behind position p depends on the weights, on the options that change arithmetic and
+// on the tokens 0..p, on nothing else. The first two make the identity (identity()): the model's metadata, the samples
+// of its weights that neighbours of a relay compare, the kernels in use, the shape of the rings and VERSION, which has
+// to be raised whenever a change to the engine changes a key. The number of lanes, --max-pos, --chats, the output head and
+// the sizes of steps are not in it: they change no key. The name of a prefix is BLAKE3(identity, tokens).
+//
+// A file is a PART: positions lo..hi of a text, and all that is needed to go on at hi:
+//   tokens lo..hi; the compressed rows completed at positions lo..hi, of every source layer; the rings of the chat at hi
+//   (window keys, and the inputs of incomplete rows for layers that make rows); the drafter's states before hi, if there was one.
+// What is before lo is in the parent, another part, named in the header. The text of a part is the first lo tokens of
+// its parent's text, then its own. lo may lie inside the parent: a template drops the thoughts of old answers, so a new prompt
+// often leaves the old text a few tokens before its end. Rows never change once complete, so those of a parent are
+// good up to lo. Of a chain only the last part's rings are read. As the rings reach back `keep` positions, a part serves
+// every q in high-keep..hi, where high is one past the highest position whose keys are in the ring.
+//
+// The file, all numbers little endian:
+//   head     magic, VERSION, its length, xxh64 of the rest of it; identity, name, parent's name; lo, hi, high, flags;
+//            sizes; per source layer: ratio, first row, rows; the layers that make rows; xxh64 of every chunk; the tokens
+//   rows     of source layer after source layer, half floats, checked in chunks of CHUNK bytes
+//   tail     window keys, inputs of rows, drafter: read as a whole
+// It is written to NAME.prefix.new, the head last, then synced and renamed. A file that is cut short, damaged, of
+// another version or identity is named on standard error and not used. A chunk is checked before anything of it is used.
+// Nothing here protects against someone who can write to the directory: the sums find damage, not intent.
+//
+// The files hold the users' texts as tokens. The directory has to be 0700 and the process's own, files are 0600. Its size stays below a limit: before
+// a part is written, the one used least recently goes that no other part stands on. Files of other identities
+// count and go the same way; files with other names are never touched. One process has the directory at a time (flock).
+//
+// Saving. Positions are chosen when a run begins (Plan.new): those the run names in save= (the end of the system prompt and
+// tools), every --store-every tokens of a long prompt, so that a run given up half way or a text changed in the middle
+// loses little, and the end of the prompt if --store-min tokens are new. There lane 0 copies the rings between two
+// calls, as for the copies in memory; everything else is the saver's: a thread that reads the rows from the chat's place
+// while the chat goes on. That is safe as rows before hi are not written again, unless a new run takes the place from
+// before hi. Then the network thread raises the chat's count first, and the saver, which looks at the count after
+// each chunk and before the rename, gives the part up.
+// A turn adds a few hundred tokens, but the rings weigh as much as thousands. So a part that ends a prompt is replaced by the
+// next one of the same text, as long as the two together are no longer than --store-every.
+//
+// Loading. A new run takes what saves most of: its own chat's rings; those of another chat (the lanes copy the rows); a part.
+// For a part the network thread first sends FENCE through the lanes, as one may still write rows for the last run
+// of the place. Then the loader and READERS - 1 more threads read the chunks into the rows of the chat. The chat's own
+// rows before the first that differs are left alone, so if a file turns out bad, the next best is tried, in the end what the
+// chat had. The rings, the drafter's states and the tokens go through the Shelf to the lanes. Other chats go on meanwhile.
+
+/// Raise it whenever the same model and options give other rows or keys, or the file changes.
+pub const VERSION: u64 = 1
+priv const MAGIC: u64 = 0x5849464552504242          // BBPREFIX
+/// Bytes that are read, checked and used together.
+priv const CHUNK: u64 = 4194304
+/// Threads that read a part.
+priv const READERS: u64 = 4
+/// A source other than the chat's own rings has to save so many tokens more.
+pub const GAIN: u64 = 64
+priv const END: str = ".prefix"
+priv const NEW: str = ".prefix.new"
+pub const NONE: u64 = 0xffffffffffffffff
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+// ---- what a part is made of ----
+
+/// Sizes that follow from the model, the rings and the drafter.
+pub struct Shape {
+    wide: u64               // numbers in a row
+    ratios: Vec<u64>        // of the source layers, in the order of Shared.slot
+    layers: u64
+    owners: Vec<u64>        // layers that make rows
+    raw: u64                // window keys of a chat, numbers
+    st: u64                 // inputs of rows of one layer, numbers
+    keep: u64
+    draft: [u64; 4]         // 0: none, 1: DSpark, 2: DSpine2; then numbers in state, win and index
+}
+
+pub fn Shape.new(m: ds.Model, sh: ds.layer.Shared, draft: [u64; 4]) -> Shape {
+    let ratios: Vec<u64> = []
+    let owners: Vec<u64> = []
+    let most: u64 = 1
+    for l in 0..m.hp.layers {
+        if sh.slot[l] < m.hp.layers { ratios.push(m.wiring[l].ratio) }
+        if m.wiring[l].ratio > 0 && m.wiring[l].kv_src == l.to_i64() { owners.push(l) }
+    }
+    for l in m.layers { most = std.num.max(most, l.ratio) }
+    Shape { wide: m.hp.head + m.hp.idx_head, ratios, layers: m.hp.layers, owners, raw: m.hp.layers*sh.raw_cap*m.hp.head, st: (most + sh.keep)*m.hp.head, keep: sh.keep, draft }
+}
+
+priv fn Shape.tail(s: Shape, drafts: bool) -> u64 {
+    2*s.raw + 8*s.owners.len()*s.st + (if drafts { 2*s.draft[1] + 2*s.draft[2] + 4*s.draft[3] } else { 0u64 })
+}
+
+/// See the top. numbers: whatever else changes keys.
+pub fn identity(print: [u8], marks: [u64], numbers: [u64]) -> Vec<u8> {
+    let d = std.bytes.Bytes.new()
+    d.push_u64_le(VERSION)
+    d.push_u64_le(if ds.num.X86 { 1 } else { 0u64 })
+    d.push_u64_le(if ds.num.ZEN { 1 } else { 0u64 })
+    d.push_u64_le(print.len())
+    d.push_bytes(print)
+    for list in [numbers, marks] {
+        d.push_u64_le(list.len())
+        for v in list { d.push_u64_le(v) }
+    }
+    let h = std.hash.Blake3.new()
+    h.update(d.view_of())
+    h.finish().to_vec()
+}
+
+priv fn hex(d: [u8]) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(2*d.len())
+    for b in d { out.push_byte(digits[(b >> 4).to_u64()]); out.push_byte(digits[(b & 15).to_u64()]) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn name_of(id: [u8], text: [u32]) -> str {
+    let d = std.bytes.Bytes.with_capacity(32 + 4*text.len())
+    d.push_bytes(id)
+    for t in text { d.push_u32_le(t) }
+    let h = std.hash.Blake3.new()
+    h.update(d.view_of())
+    hex(h.finish())
+}
+
+// ---- the directory ----
+
+pub struct Part {
+    serial: u64             // stays with the part, and is never given to another
+    name: str
+    parent: u64             // its place in Index.parts, or NONE
+    lo: u64
+    hi: u64
+    high: u64
+    named: bool             // the run asked for it
+    toks: Vec<u32>          // lo..hi
+    bytes: u64
+    used: u64
+    kids: u64               // parts that stand on it
+}
+
+/// A file that is not used but counts.
+priv struct Other { name: str, bytes: u64, used: u64 }
+
+pub struct Index {
+    dir: str
+    limit: u64              // bytes
+    every: u64
+    id: Vec<u8>
+    parts: Vec<Part>        // a parent before the parts on it. cut() moves them, so what outlives the lock is a serial, not a place
+    others: Vec<Other>
+    clock: u64              // larger than every used
+    next: u64               // serial of the next part
+}
+
+/// No store.
+pub fn Index.none() -> Index { Index { dir: "", limit: 0, every: 0, id: [], parts: [], others: [], clock: 0, next: 0 } }
+
+pub fn Index.on(ix: Index) -> bool { ix.dir != "" }
+
+/// Where the part of that serial is now, or NONE if it is gone.
+priv fn Index.place(ix: Index, serial: u64) -> u64 {
+    for i in 0..ix.parts.len() { if ix.parts[i].serial == serial { return i } }
+    NONE
+}
+
+priv fn Index.path(ix: Index, name: str) -> str { "${ix.dir}/$name$END" }
+
+priv fn Index.total(ix: Index) -> u64 {
+    let sum: u64 = 0
+    for p in ix.parts { sum += p.bytes }
+    for o in ix.others { sum += o.bytes }
+    sum
+}
+
+/// Whether it is the name of a file of ours: 64 hex digits and END.
+priv fn ours(file: str) -> bool {
+    let d: [u8] = file
+    if d.len() != 64 + END.len() || !file.ends_with(END) { return false }
+    for b in d[0..64] { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+/// The user a file or directory belongs to, or "". The file service does not tell, and std.os.lstat needs a service that main does not have.
+priv fn owner(path: str) -> str needs { std.sys.Process } {
+    let ask = std.sys.command("/usr/bin/stat")
+    ask.args = ["-c", "%u", "--", path.clone()]
+    ask.timeout_ns = 10000000000
+    try { std.sys.Process.run(ask)?.stdout.trim().clone() } catch { _ => "" }
+}
+
+/// What keeps the directory from being private, or "". A link is refused too.
+priv fn private(dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let st = try { std.sys.Fs.stat(dir)? } catch { _ => return "cannot read $dir" }
+    if !(st.kind is .Dir) { return "$dir is no directory" }
+    let whose = owner(dir)
+    match std.os.current_euid() {
+        .Some(me) => {
+            if whose == "" { return "cannot tell whose $dir is" }
+            if whose != "$me" { return "$dir belongs to another user" }
+        },
+        .None => return "cannot tell whose $dir is",
+    }
+    if (st.mode & 511) != 448 { return "$dir has to be of mode 0700, as it holds texts" }
+    ""
+}
+
+/// Reads the heads of all files. The answer is what is wrong with the directory, or "". Unless it is "", the store stays off.
+pub fn Index.open(mut ix: Index, dir: str, limit: u64, every: u64, id: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        if try { std.sys.Fs.create_dir_mode(dir, 448)?; false } catch { _ => true } { return "cannot make $dir" }
+    }
+    let shut = private(dir)
+    if shut != "" { return shut }
+    // One process at a time. The lock ends with the process, or here if the directory cannot be used.
+    let entries: Vec<std.sys.DirEntry> = []
+    let why = try {
+        let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/lock"), .ReadWriteCreateNoFollow, 384)?
+        let wrong = if try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { _ => false } {
+            try { entries = std.sys.Fs.list(dir)?; "" } catch { _ => "cannot read $dir" }
+        } else { "another process uses $dir" }
+        if wrong == "" { let _ = std.os.into_raw(move lock) } else { std.sys.Fs.close(move lock) ?? () }
+        wrong
+    } catch { _ => "cannot write to $dir" }
+    if why != "" { return why }
+    ix.dir = dir.clone()
+    ix.limit = limit
+    ix.every = every
+    ix.id = id.clone()
+    let heads: Vec<Head> = []
+    let used: Vec<u64> = []
+    for e in entries {
+        if !(e.kind is .File) { continue }
+        if e.name.ends_with(NEW) && ours(e.name[0..(e.name.len() - 4)]) {
+            // Left by a process that ended while it wrote.
+            std.sys.Fs.remove("$dir/${e.name}") ?? ()
+            continue
+        }
+        if !ours(e.name) { continue }
+        let s = try { std.sys.Fs.stat("$dir/${e.name}")? } catch { _ => continue }
+        let when = std.num.max(s.modified.ns, 0i64).to_u64()
+        ix.clock = std.num.max(ix.clock, when)
+        let h = Head.read("$dir/${e.name}", s.len, id)
+        if h.why == "" && "${h.name}$END" != e.name { h.why = "the name does not belong to what is in it" }
+        if h.why != "" {
+            say("prefix store: ignored ${e.name}: ${h.why}")
+            ix.others.push(Other { name: e.name.clone(), bytes: s.len, used: when })
+            continue
+        }
+        heads.push(move h)
+        used.push(when)
+    }
+    // Parents before the parts that stand on them.
+    let done = Vec.filled<bool>(heads.len(), false)
+    loop {
+        let more = false
+        for i in 0..heads.len() {
+            if done[i] { continue }
+            let up = NONE
+            if heads[i].parent != "" {
+                for k in 0..ix.parts.len() { if ix.parts[k].name == heads[i].parent { up = k } }
+                if up == NONE { continue }
+            }
+            done[i] = true
+            more = true
+            let text = ix.text(up, heads[i].lo)
+            for t in heads[i].toks { text.push(t) }
+            if text.len() != heads[i].hi || name_of(id, text) != heads[i].name {
+                say("prefix store: ignored ${heads[i].name}$END: its tokens are not those of its name")
+                ix.others.push(Other { name: "${heads[i].name}$END", bytes: heads[i].bytes, used: used[i] })
+                continue
+            }
+            ix.add(heads[i], up, used[i])
+        }
+        if !more { break }
+    }
+    for i in 0..heads.len() {
+        if done[i] { continue }
+        say("prefix store: ignored ${heads[i].name}$END: the part before it is missing")
+        ix.others.push(Other { name: "${heads[i].name}$END", bytes: heads[i].bytes, used: used[i] })
+    }
+    say("prefix store: ${ix.parts.len()} parts and ${ix.others.len()} files that are not used in $dir, ${ix.total() >> 20} of ${limit >> 20} MB")
+    ""
+}
+
+priv fn Index.add(mut ix: Index, h: Head, up: u64, used: u64) {
+    if up != NONE { ix.parts[up].kids += 1 }
+    ix.parts.push(Part { serial: ix.next, name: h.name.clone(), parent: up, lo: h.lo, hi: h.hi, high: h.high, named: h.named, toks: h.toks.clone(), bytes: h.bytes, used, kids: 0 })
+    ix.next += 1
+}
+
+/// The first n tokens of a part's text, or fewer.
+priv fn Index.text(ix: Index, at: u64, n: u64) -> Vec<u32> {
+    let chain: Vec<[u64; 2]> = []
+    let k = at
+    let to = n
+    while k != NONE {
+        to = std.num.min(to, ix.parts[k].hi)
+        if to > ix.parts[k].lo { chain.push([k, to]) }
+        to = std.num.min(to, ix.parts[k].lo)
+        k = ix.parts[k].parent
+    }
+    let out: Vec<u32> = []
+    for i in 0..chain.len() {
+        let c = chain[chain.len() - 1 - i]
+        let p = ix.parts[c[0]]
+        for t in p.toks[0..(c[1] - p.lo)] { out.push(t) }
+    }
+    out
+}
+
+/// Takes it off the list, and those that stand on it, as they cannot be used either. The places of others change. The answer: their files.
+priv fn Index.cut(mut ix: Index, at: u64) -> Vec<str> {
+    let gone: Vec<str> = []
+    let up = ix.parts[at].parent
+    if up != NONE { ix.parts[up].kids -= 1 }
+    // A parent has a lower place than the parts on it, so its new place is known when they need it.
+    let places = Vec.filled<u64>(ix.parts.len(), NONE)
+    let left: u64 = 0
+    for i in 0..ix.parts.len() {
+        let on = ix.parts[i].parent
+        if i == at || (on != NONE && places[on] == NONE) {
+            gone.push(ix.parts[i].name.clone())
+            ix.parts[i].serial = NONE
+            continue
+        }
+        if on != NONE { ix.parts[i].parent = places[on] }
+        places[i] = left
+        left += 1
+    }
+    ix.parts.retain({ p => p.serial != NONE })
+    gone
+}
+
+/// For every part, how many tokens its text shares with toks.
+priv fn Index.shared(ix: Index, toks: [u64]) -> Vec<u64> {
+    let out = Vec.filled<u64>(ix.parts.len(), 0)
+    // A parent has a lower place than the parts on it.
+    for i in 0..ix.parts.len() {
+        let p = ix.parts[i]
+        let n: u64 = 0
+        if p.parent != NONE {
+            n = std.num.min(out[p.parent], p.lo)
+            if n < p.lo { out[i] = n; continue }
+        }
+        let most = std.num.min(p.toks.len(), toks.len() - std.num.min(n, toks.len()))
+        let k: u64 = 0
+        while k < most && p.toks[k].to_u64() == toks[n + k] { k += 1 }
+        out[i] = n + k
+    }
+    out
+}
+
+/// Up to where a run of toks could begin from a part, and which. At least the last token has to be run.
+pub fn Index.find(ix: Index, toks: [u64], keep: u64) -> (u64, u64) {
+    let best: u64 = 0
+    let which = NONE
+    if ix.parts.len() == 0 { return (best, which) }
+    let n = ix.shared(toks[0..(toks.len() - 1)])
+    for i in 0..n.len() {
+        if n[i] > best && ix.parts[i].high - std.num.min(n[i], ix.parts[i].high) <= keep { best = n[i]; which = i }
+    }
+    (best, which)
+}
+
+/// The end of the longest part whose whole text toks begins with.
+pub fn Index.stored(ix: Index, toks: [u64]) -> u64 {
+    let best: u64 = 0
+    if ix.parts.len() == 0 { return best }
+    let n = ix.shared(toks)
+    for i in 0..n.len() { if n[i] == ix.parts[i].hi && n[i] > best { best = n[i] } }
+    best
+}
+
+/// Takes files off the list until bytes more fit; the part of serial `keep` and those before it stay. None if that is not enough.
+priv fn Index.room(mut ix: Index, bytes: u64, keep: u64) -> Option<Vec<str>> {
+    let gone: Vec<str> = []
+    if bytes > ix.limit { return .None }
+    while ix.total() + bytes > ix.limit {
+        // Anew each time, as cut() changes the places.
+        let stay = Vec.filled<bool>(ix.parts.len(), false)
+        let k = ix.place(keep)
+        while k != NONE { stay[k] = true; k = ix.parts[k].parent }
+        let at = NONE
+        let least = NONE
+        let other = false
+        for i in 0..ix.parts.len() {
+            let p = ix.parts[i]
+            if p.kids == 0 && !stay[i] && p.used < least { at = i; least = p.used }
+        }
+        for i in 0..ix.others.len() { if ix.others[i].used < least { at = i; least = ix.others[i].used; other = true } }
+        if at == NONE {
+            // What was taken off the list is gone all the same.
+            return if gone.len() > 0 { .Some(gone) } else { .None }
+        }
+        if other {
+            gone.push(ix.others[at].name.clone())
+            ix.others = [ix.others[i].clone() for i in 0..ix.others.len() if i != at]
+        } else { for name in ix.cut(at) { gone.push("$name$END") } }
+    }
+    .Some(gone)
+}
+
+// ---- the head of a file ----
+
+pub struct Head {
+    why: str                // what is wrong; then nothing else is good
+    name: str
+    parent: str
+    lo: u64
+    hi: u64
+    high: u64
+    named: bool
+    bytes: u64              // of the whole file
+    size: u64               // of the head
+    rows: u64               // bytes
+    tail: u64
+    tail_sum: u64
+    wide: u64
+    raw: u64
+    st: u64
+    draft: [u64; 4]
+    held: [u64; 3]          // low, seen and base of the drafter
+    sources: Vec<[u64; 3]>  // ratio, first row, rows
+    owners: Vec<u64>
+    sums: Vec<u64>
+    toks: Vec<u32>
+}
+
+priv const FIXED: u64 = 304
+
+priv fn Head.new() -> Head {
+    Head { why: "", name: "", parent: "", lo: 0, hi: 0, high: 0, named: false, bytes: 0, size: 0, rows: 0, tail: 0, tail_sum: 0, wide: 0, raw: 0, st: 0, draft: [0, 0, 0, 0], held: [0, 0, 0],
+           sources: [], owners: [], sums: [], toks: [] }
+}
+
+priv fn Head.measure(h: Head) -> u64 {
+    let n = FIXED + 24*h.sources.len() + 8*h.owners.len() + 8*((h.rows + CHUNK - 1)/CHUNK) + 4*(h.hi - h.lo)
+    (n + 4095)/4096*4096
+}
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let d: [u8] = s
+    let out: Vec<u8> = []
+    if d.len() != 64 { return Vec.filled<u8>(32, 0) }
+    for i in 0..32 {
+        let v: u8 = 0
+        for k in 0..2 { let c = d[2*i + k]; v = v*16 + (if c <= '9' { c - '0' } else { c - 'a' + 10 }) }
+        out.push(v)
+    }
+    out
+}
+
+priv fn Head.write(h: Head, id: [u8]) -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.with_capacity(h.size)
+    for v in [MAGIC, VERSION, h.size, 0u64] { d.push_u64_le(v) }
+    d.push_bytes(id)
+    d.push_bytes(unhex(h.name))
+    d.push_bytes(unhex(h.parent))
+    for v in [h.lo, h.hi, h.high, if h.named { 1u64 } else { 0u64 }, h.bytes, CHUNK, h.rows, h.tail, h.tail_sum, h.wide, h.sources.len(), h.raw, h.st, h.owners.len(),
+              h.draft[0], h.draft[1], h.draft[2], h.draft[3], h.held[0], h.held[1], h.held[2], h.sums.len()] { d.push_u64_le(v) }
+    assert d.len() == FIXED
+    for s in h.sources { for v in s { d.push_u64_le(v) } }
+    for v in h.owners { d.push_u64_le(v) }
+    for v in h.sums { d.push_u64_le(v) }
+    for t in h.toks { d.push_u32_le(t) }
+    d.resize(h.size, 0)
+    let sum = std.hash.xxh64(d.view_of()[32..h.size], VERSION)
+    d.put_u64_le(24, sum)
+    d
+}
+
+priv fn bad(why: str) -> Head { let h = Head.new(); h.why = why.clone(); h }
+
+/// Up to n bytes from `at` on; fewer, if the file ends or cannot be read.
+priv fn piece(path: str, at: u64, n: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(n)
+    try {
+        let f = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        let _ = std.sys.Fs.read_at(f, at, n, mut out) ?? 0
+        std.sys.Fs.close(move f)?
+    } catch { _ => out.clear() }
+    out
+}
+
+priv fn Head.read(path: str, bytes: u64, id: [u8]) -> Head needs { std.sys.Fs } {
+    let first = piece(path, 0, FIXED)
+    if first.len() < FIXED { return bad("it is cut short") }
+    let v = [std.bytes.load_u64_le(first.view_of(), 8*i) for i in 0..(FIXED/8)]
+    if v[0] != MAGIC { return bad("it is no prefix") }
+    if v[1] != VERSION { return bad("it is of version ${v[1]}, not $VERSION") }
+    let size = v[2]
+    if size < FIXED || size > bytes || size > (1u64 << 30) { return bad("it is cut short") }
+    let whole = piece(path, 0, size)
+    if whole.len() != size { return bad("it cannot be read") }
+    let d = whole.view_of()
+    if std.hash.xxh64(d[32..size], VERSION) != v[3] { return bad("its head is damaged") }
+    if !std.bytes.eq(d[32..64], id) { return bad("it is of another model or other options") }
+    let h = Head.new()
+    h.name = hex(d[64..96])
+    let up = false
+    for b in d[96..128] { if b != 0 { up = true } }
+    if up { h.parent = hex(d[96..128]) }
+    h.lo = v[16]; h.hi = v[17]; h.high = v[18]; h.named = v[19] != 0
+    h.bytes = v[20]; h.size = size; h.rows = v[22]; h.tail = v[23]; h.tail_sum = v[24]; h.wide = v[25]; h.raw = v[27]; h.st = v[28]
+    h.draft = [v[30], v[31], v[32], v[33]]
+    h.held = [v[34], v[35], v[36]]
+    if h.bytes != bytes { return bad("it is cut short: $bytes of ${h.bytes} bytes") }
+    // The sum holds, so what follows is as it was written.
+    let ok = v[21] == CHUNK && h.lo < h.hi && h.hi <= h.high && v[26] < 4096 && v[29] < 4096 && h.hi < (1u64 << 28) && h.rows < bytes && v[37] == (h.rows + CHUNK - 1)/CHUNK
+    if !ok || FIXED + 24*v[26] + 8*v[29] + 8*v[37] + 4*(h.hi - h.lo) > size || h.bytes != h.size + h.rows + h.tail { return bad("its head makes no sense") }
+    let at = FIXED
+    for i in 0..v[26] { h.sources.push([std.bytes.load_u64_le(d, at), std.bytes.load_u64_le(d, at + 8), std.bytes.load_u64_le(d, at + 16)]); at += 24 }
+    for i in 0..v[29] { h.owners.push(std.bytes.load_u64_le(d, at)); at += 8 }
+    for i in 0..v[37] { h.sums.push(std.bytes.load_u64_le(d, at)); at += 8 }
+    for i in 0..(h.hi - h.lo) { h.toks.push(std.bytes.load_u32_le(d, at)); at += 4 }
+    h
+}
+
+/// Whether the rings and rows are those of this process. As the identity is the same, they should be.
+priv fn Head.fits(h: Head, s: Shape) -> bool {
+    if h.wide != s.wide || h.raw != s.raw || h.st != s.st || h.sources.len() != s.ratios.len() || h.owners != s.owners { return false }
+    let sum: u64 = 0
+    for i in 0..h.sources.len() {
+        let r = h.sources[i]
+        if r[0] != s.ratios[i] || r[1] != h.lo/r[0] || r[1] + r[2] != h.hi/r[0] { return false }
+        sum += 2*r[2]*h.wide
+    }
+    let drafter = Shape { draft: h.draft, ..s.clone() }
+    sum == h.rows && h.tail == drafter.tail(h.draft[0] != 0)
+}
+
+// ---- between the threads ----
+
+/// What a chat goes on from, for the lanes: they take it when they come to its RESUME.
+pub struct Kit { toks: Vec<u64>, ring: ds.layer.Held, drafts: ds.spark.Held }
+
+pub fn Kit.none() -> Kit { Kit { toks: [], ring: ds.layer.Held.new(), drafts: ds.spark.Held.new() } }
+
+/// A part to be saved, from lane 0. toks: all before hi. count: see Marks.
+pub struct Save { chat: u64, count: u64, toks: Vec<u64>, high: u64, named: bool, ring: ds.layer.Held, drafts: ds.spark.Held, at: u64 }
+
+/// A part to be loaded into a chat, for a run of toks. same: of the chat's rows, those of positions before it are good. least: what it has to save.
+pub struct Load { chat: u64, run: u64, toks: Vec<u64>, same: u64, least: u64 }
+
+/// The answer. q 0: there was none after all.
+pub struct Loaded { chat: u64, run: u64, q: u64, high: u64 }
+
+/// Per chat: how often its rows were given to a text that differs before the end of a save; and whether a load is to stop.
+pub struct Marks { count: Vec<std.sync.Atomic<u64>>, stop: Vec<std.sync.Atomic<u64>> }
+
+pub fn Marks.new(chats: u64) -> Marks { Marks { count: [std.sync.Atomic.new<u64>(0) for i in 0..chats], stop: [std.sync.Atomic.new<u64>(0) for i in 0..chats] } }
+
+/// What all of them share.
+pub linear struct Desk { index: std.sync.Shared<std.sync.Mutex<Index>>, shelf: std.sync.Shared<std.sync.Mutex<Vec<Kit>>>, marks: std.sync.Shared<Marks> }
+
+pub fn Desk.new(move ix: Index, chats: u64) -> Desk {
+    let kits = [Kit.none() for i in 0..chats]
+    Desk { index: std.sync.Shared.new_mutex(move ix), shelf: std.sync.Shared.new_mutex(move kits), marks: std.sync.Shared.new(move Marks.new(chats)) }
+}
+
+pub fn Desk.share(d: Desk) -> Desk { Desk { index: d.index.share(), shelf: d.shelf.share(), marks: d.marks.share() } }
+
+pub fn Desk.release(move d: Desk) {
+    let Desk { index, shelf, marks } = move d
+    std.sync.Shared.release_mutex(move index)
+    std.sync.Shared.release_mutex(move shelf)
+    std.sync.Shared.release(move marks)
+}
+
+/// The chat's rows from a position before the end of a save on are about to be written again.
+pub fn Desk.raise(d: Desk, chat: u64) -> u64 { d.marks.with({ m => m.count[chat].fetch_add(1, .AcqRel) + 1 }) }
+
+pub fn Desk.stop(d: Desk, chat: u64, on: bool) { d.marks.with({ m => m.stop[chat].store(if on { 1u64 } else { 0u64 }, .Release) }) }
+
+pub fn Desk.stored(d: Desk, toks: [u64]) -> u64 { d.index.with_mutex({ mut ix => ix.stored(toks) }) }
+
+pub fn Desk.find(d: Desk, toks: [u64], keep: u64) -> u64 { d.index.with_mutex({ mut ix => { let (q, _) = ix.find(toks, keep); q } }) }
+
+pub fn Desk.put(d: Desk, chat: u64, move k: Kit) { d.shelf.with_mutex({ mut s => { s[chat] = move k } }) }
+
+/// For one lane; the others still need the tokens.
+pub fn Desk.take(d: Desk, chat: u64) -> Kit { d.shelf.with_mutex({ mut s => { let toks = s[chat].toks.clone(); let k = std.mem.replace(mut s[chat], Kit { toks: toks.clone(), ring: ds.layer.Held.new(), drafts: ds.spark.Held.new() }); k } }) }
+
+pub fn Desk.text(d: Desk, chat: u64, n: u64) -> Vec<u64> { d.shelf.with_mutex({ mut s => s[chat].toks[0..std.num.min(n, s[chat].toks.len())].to_vec() }) }
+
+/// The network thread's side. on: there is a directory.
+pub linear struct Front { desk: Desk, loads: std.sync.Sink<Load>, loaded: std.sync.Channel<Loaded>, on: bool, least: u64, every: u64 }
+
+pub fn Front.new(move desk: Desk, move loads: std.sync.Sink<Load>, move loaded: std.sync.Channel<Loaded>, on: bool, least: u64, every: u64) -> Front {
+    Front { desk: move desk, loads: move loads, loaded: move loaded, on, least, every }
+}
+
+pub fn Front.release(move f: Front) {
+    let Front { desk, loads, loaded, .. } = move f
+    desk.release()
+    std.sync.Sink.release(move loads)
+    std.sync.Channel.release(move loaded)
+}
+
+/// The lanes' side.
+pub linear struct Back { desk: Desk, saves: std.sync.Sink<Save>, ratios: Vec<u64> }
+
+pub fn Back.new(move desk: Desk, move saves: std.sync.Sink<Save>, ratios: [u64]) -> Back {
+    Back { desk: move desk, saves: move saves, ratios: ratios.to_vec() }
+}
+
+pub fn Back.release(move b: Back) {
+    let Back { desk, saves, .. } = move b
+    desk.release()
+    std.sync.Sink.release(move saves)
+}
+
+/// Copies the rows that positions same..upto complete from one chat's place to another's. Each lane does its share.
+pub fn Back.copy_rows(b: Back, sh: ds.layer.Shared, wide: u64, from: u64, chat: u64, same: u64, upto: u64, lane: u64) {
+    for i in 0..b.ratios.len() {
+        let first = same/b.ratios[i]
+        let rows = upto/b.ratios[i] - first
+        let lo = first + rows*lane/sh.lanes
+        let hi = first + rows*(lane + 1)/sh.lanes
+        if lo == hi { continue }
+        let x = sh.row(from, i, lo)*wide
+        let y = sh.row(chat, i, lo)*wide
+        for k in 0..((hi - lo)*wide) { sh.comp[y + k].store(sh.comp[x + k].load(.Relaxed), .Relaxed) }
+    }
+}
+
+/// How many tokens two texts share.
+pub fn common(a: [u64], b: [u64]) -> u64 {
+    let n: u64 = 0
+    let most = std.num.min(a.len(), b.len())
+    while n < most && a[n] == b[n] { n += 1 }
+    n
+}
+
+/// Where a run that begins at `from` saves: positions in rising order, and which of them it named. stored: the end of what is stored of its prompt.
+pub fn plan(from: u64, prompt: u64, stored: u64, named: [u64], least: u64, every: u64) -> Vec<[u64; 2]> {
+    let out: Vec<[u64; 2]> = []
+    let names = named.to_vec()
+    names.sort()
+    let last = stored
+    for k in 0..(names.len() + 1) {
+        let own = k < names.len()
+        let to = if own { names[k] } else { prompt }
+        if own && (to <= from || to <= last || to > prompt) { continue }
+        while every > 0 && to > last + every + least {
+            last += every
+            if last > from { out.push([last, 0]) }
+        }
+        if to > from && (own || to >= last + least) && to > last { out.push([to, if own { 1u64 } else { 0u64 }]); last = to }
+    }
+    out
+}
+
+// ---- saving ----
+
+/// The thread that saves, until all lanes are gone.
+pub linear struct Saver { all: std.sync.Shared<ds.layer.Shared>, shape: Shape, desk: Desk, orders: std.sync.Channel<Save> }
+
+pub fn Saver.release(move s: Saver) {
+    let Saver { all, desk, orders, .. } = move s
+    std.sync.Shared.release(move all)
+    desk.release()
+    std.sync.Channel.release(move orders)
+}
+
+pub fn Saver.run(move s: Saver) needs { std.sys.Fs, std.sys.Stdio } {
+    loop {
+        let o = try { s.orders.recv()? } catch { _ => break }
+        let why = s.all.with({ sh => save(sh, s.shape, s.desk, o) })
+        if why != "" { say("prefix store: ${o.toks.len()} tokens of chat ${o.chat} not saved: $why") }
+    }
+    s.release()
+}
+
+/// Half floats of a list, little endian.
+priv fn push_halves(mut out: std.bytes.Bytes, v: [u16]) { for x in v { out.push_u16_le(x) } }
+
+priv fn tail_of(o: Save, s: Shape, drafts: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.tail(drafts))
+    push_halves(mut out, o.ring.raw)
+    for l in s.owners { for x in o.ring.st_kv[(l*s.st)..((l + 1)*s.st)] { out.push_u32_le(x.to_bits()) } }
+    for l in s.owners { for x in o.ring.st_sc[(l*s.st)..((l + 1)*s.st)] { out.push_u32_le(x.to_bits()) } }
+    if drafts {
+        push_halves(mut out, o.drafts.state)
+        push_halves(mut out, o.drafts.win)
+        for x in o.drafts.index { out.push_u32_le(x) }
+    }
+    out
+}
+
+/// Bytes from..to of the rows that h says, from the chat's place.
+priv fn gather(sh: ds.layer.Shared, h: Head, chat: u64, from: u64, to: u64, mut out: std.bytes.Bytes) {
+    let at: u64 = 0                 // where the source's rows begin, bytes
+    for i in 0..h.sources.len() {
+        let r = h.sources[i]
+        let end = at + 2*r[2]*h.wide
+        if r[2] > 0 && from < end && to > at {
+            let base = sh.row(chat, i, r[1])*h.wide
+            let a = base + (std.num.max(from, at) - at)/2
+            let b = base + (std.num.min(to, end) - at)/2
+            for x in a..b { out.push_u16_le(sh.comp[x].load(.Relaxed)) }
+        }
+        at = end
+    }
+}
+
+/// The answer: why not, or "".
+priv fn save(sh: ds.layer.Shared, s: Shape, desk: Desk, o: Save) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let hi = o.toks.len()
+    if desk.marks.with({ m => m.count[o.chat].load(.Acquire) }) != o.count { return "the chat has another text by now" }
+    let h = Head.new()
+    // Where it goes, and what it stands on: serials, once the lock is given back.
+    let up = NONE
+    let old = NONE
+    let known = false
+    let id: Vec<u8> = []
+    let dir = ""
+    desk.index.with_mutex({ mut ix => {
+        id = ix.id.clone()
+        dir = ix.dir.clone()
+        let n = ix.shared(o.toks)
+        for i in 0..n.len() {
+            let p = ix.parts[i]
+            if n[i] == hi && p.hi == hi { known = true; if o.named { ix.parts[i].named = true } }
+            if n[i] >= GAIN && (up == NONE || n[i] > n[up]) { up = i }
+        }
+        if up != NONE {
+            let p = ix.parts[up]
+            h.lo = std.num.min(n[up], hi - 1)
+            // The last end of the same text is not needed any more.
+            if !p.named && p.kids == 0 && n[up] + s.keep >= p.hi && hi - p.lo <= ix.every { old = up; h.lo = p.lo; up = p.parent }
+            if up != NONE { h.parent = ix.parts[up].name.clone(); up = ix.parts[up].serial }
+            if old != NONE { old = ix.parts[old].serial }
+        }
+    } })
+    if known { return "" }
+    h.hi = hi
+    h.high = std.num.max(o.high, hi)
+    h.named = o.named
+    for t in o.toks[h.lo..hi] { h.toks.push(t.to_u32()) }
+    let text = [t.to_u32() for t in o.toks]
+    h.name = name_of(id, text)
+    h.wide = s.wide
+    h.raw = s.raw
+    h.st = s.st
+    h.owners = s.owners.clone()
+    for r in s.ratios { h.sources.push([r, h.lo/r, hi/r - h.lo/r]); h.rows += 2*(hi/r - h.lo/r)*s.wide }
+    let drafts = s.draft[0] != 0 && o.drafts.full && o.drafts.state.len() == s.draft[1]
+    if drafts { h.draft = s.draft; h.held = [o.drafts.low, o.drafts.seen, o.drafts.base] }
+    let tail = tail_of(o, s, drafts)
+    h.tail = tail.len()
+    h.tail_sum = std.hash.xxh64(tail.view_of(), VERSION)
+    h.size = h.measure()
+    h.bytes = h.size + h.rows + h.tail
+    let fits = false
+    let gone: Vec<str> = []
+    desk.index.with_mutex({ mut ix => {
+        let up_or_old = if ix.place(old) != NONE { old } else { up }
+        if ix.room(h.bytes, up_or_old) is .Some(v) { gone = v; fits = ix.total() + h.bytes <= ix.limit }
+    } })
+    for name in gone { std.sys.Fs.remove("$dir/$name") ?? (); say("prefix store: dropped $name to make room") }
+    if !fits { return "${h.bytes >> 20} MB do not fit" }
+    let path = "$dir/${h.name}$END"
+    let fresh = "$path.new"
+    std.sys.Fs.remove(fresh) ?? ()
+    let lost = false
+    let why = try {
+        let f = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .CreateNew, 384)?
+        let raw = std.os.into_raw(move f)
+        let broken = try {
+            let part = std.bytes.Bytes.with_capacity(CHUNK)
+            let at: u64 = 0
+            while at < h.rows && !lost {
+                let end = std.num.min(at + CHUNK, h.rows)
+                part.clear()
+                gather(sh, h, o.chat, at, end, mut part)
+                // A change that orders the reads before it: if the count is the same, no row was written meanwhile.
+                lost = desk.marks.with({ m => m.count[o.chat].fetch_add(0, .AcqRel) }) != o.count
+                h.sums.push(std.hash.xxh64(part.view_of(), VERSION))
+                write(raw, h.size + at, part.view_of())?
+                at = end
+            }
+            if !lost {
+                write(raw, h.size + h.rows, tail.view_of())?
+                write(raw, 0, h.write(id).view_of())?
+                let g = std.os.from_raw(raw)
+                let synced = try { std.sys.Fs.sync(g, .Ordered)?; true } catch { _ => false }
+                let _ = std.os.into_raw(move g)
+                if synced { "" } else { "cannot sync $fresh" }
+            } else { "" }
+        } catch { e => "cannot write $fresh: $e" }
+        std.sys.Fs.close(move std.os.from_raw(raw))?
+        if broken == "" && !lost { std.sys.Fs.rename(fresh, path)? }
+        broken
+    } catch { e => "cannot write $fresh: $e" }
+    if lost { why = "the chat has another text by now" }
+    if why != "" { std.sys.Fs.remove(fresh) ?? (); return why }
+    // The part it stands on can have turned out bad meanwhile.
+    let orphan = false
+    let count: u64 = 0
+    let total: u64 = 0
+    let dropped: Vec<str> = []
+    desk.index.with_mutex({ mut ix => {
+        let base = ix.place(up)
+        if up != NONE && base == NONE { orphan = true } else {
+            ix.clock += 1
+            ix.others = [x.clone() for x in ix.others if x.name != "${h.name}$END"]
+            ix.add(h, base, ix.clock)
+            let last = ix.place(old)
+            if last != NONE && ix.parts[last].kids == 0 { dropped = ix.cut(last) }
+            count = ix.parts.len()
+            total = ix.total()
+        }
+    } })
+    if orphan { std.sys.Fs.remove(path) ?? (); return "the part before it is gone" }
+    for name in dropped { std.sys.Fs.remove("$dir/$name$END") ?? () }
+    let now = std.perf.now_ns()
+    say("prefix store: saved chat=${o.chat} lo=${h.lo} hi=$hi bytes=${h.bytes} rows=${h.rows} tail=${h.tail} drafter=${h.draft[0]} named=${if h.named { 1u64 } else { 0u64 }} us=${(now - t0)/1000} waited_us=${(t0 - std.num.min(t0, o.at))/1000} parts=$count total=$total")
+    ""
+}
+
+priv fn write(raw: i32, at: u64, d: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    let n: u64 = 0
+    let r = try { n = std.sys.Fs.write_at(f, at, d)?; true } catch { _ => false }
+    let _ = std.os.into_raw(move f)
+    if !r || n != d.len() { fail std.sys.io_of(std.os.ENOSPC, "") }
+}
+
+// ---- loading ----
+
+/// The thread that loads, until the network thread is gone.
+pub linear struct Loader { all: std.sync.Shared<ds.layer.Shared>, shape: Shape, desk: Desk, orders: std.sync.Channel<Load>, answers: std.sync.Sink<Loaded>, waker: std.sys.Waker }
+
+pub fn Loader.release(move l: Loader) {
+    let Loader { all, desk, orders, answers, waker, .. } = move l
+    std.sync.Shared.release(move all)
+    desk.release()
+    std.sync.Channel.release(move orders)
+    std.sync.Sink.release(move answers)
+    std.sys.Waker.release(move waker)
+}
+
+pub fn Loader.run(move l: Loader) needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
+    loop {
+        let o = try { l.orders.recv()? } catch { _ => break }
+        let (q, high) = load(l.all, l.shape, l.desk, o)
+        let _ = l.answers.send(move Loaded { chat: o.chat, run: o.run, q, high })
+        l.waker.wake()
+    }
+    l.release()
+}
+
+/// A chunk of a file.
+@derive(Copy)
+priv struct Piece { file: u64, chunk: u64 }
+
+/// What the readers do. limit: per file, positions before it are taken from there.
+priv struct Work { paths: Vec<str>, heads: Vec<Head>, limit: Vec<u64>, same: u64, chat: u64, pieces: Vec<Piece> }
+
+/// next: of the pieces. bad: one more than the number of the file that is damaged, or 0.
+priv struct Pace { next: std.sync.Atomic<u64>, bad: std.sync.Atomic<u64> }
+
+priv linear struct Reader { all: std.sync.Shared<ds.layer.Shared>, work: std.sync.Shared<Work>, pace: std.sync.Shared<Pace>, marks: std.sync.Shared<Marks> }
+
+priv fn Reader.share(r: Reader) -> Reader { Reader { all: r.all.share(), work: r.work.share(), pace: r.pace.share(), marks: r.marks.share() } }
+
+priv fn Reader.release(move r: Reader) {
+    let Reader { all, work, pace, marks } = move r
+    std.sync.Shared.release(move all)
+    std.sync.Shared.release(move work)
+    std.sync.Shared.release(move pace)
+    std.sync.Shared.release(move marks)
+}
+
+priv fn Reader.run(r: Reader) needs { std.sys.Fs } {
+    r.all.with({ sh => r.work.with({ w => r.pace.with({ p => r.marks.with({ m => read(sh, w, p, m) }) }) }) })
+}
+
+/// Rows first..end of source i that file f gives.
+priv fn Work.span(w: Work, f: u64, i: u64) -> (u64, u64) {
+    let r = w.heads[f].sources[i]
+    let first = std.num.max(r[1], w.same/r[0])
+    (first, std.num.max(first, std.num.min(r[1] + r[2], w.limit[f]/r[0])))
+}
+
+/// Calls take(place in the chunk's half floats, place in comp, how many) for all of a chunk that is wanted.
+priv fn Work.each(w: Work, sh: ds.layer.Shared, p: Piece, take: (u64, u64, u64) -> ()) {
+    let h = w.heads[p.file]
+    let from = p.chunk*CHUNK/2
+    let to = std.num.min(from + CHUNK/2, h.rows/2)
+    let at: u64 = 0
+    for i in 0..h.sources.len() {
+        let r = h.sources[i]
+        let (first, end) = w.span(p.file, i)
+        if end > first {
+            let a = at + (first - r[1])*h.wide
+            let b = at + (end - r[1])*h.wide
+            let x = std.num.max(a, from)
+            let y = std.num.min(b, to)
+            if x < y { take(x - from, sh.row(w.chat, i, first)*h.wide + (x - a), y - x) }
+        }
+        at += r[2]*h.wide
+    }
+}
+
+priv fn read(sh: ds.layer.Shared, w: Work, pace: Pace, marks: Marks) needs { std.sys.Fs } {
+    let d = std.bytes.Bytes.with_capacity(CHUNK)
+    let fd: i32 = -1
+    let file = NONE
+    loop {
+        let k = pace.next.fetch_add(1, .Relaxed)
+        if k >= w.pieces.len() || pace.bad.load(.Relaxed) != 0 || marks.stop[w.chat].load(.Acquire) != 0 { break }
+        let p = w.pieces[k]
+        let h = w.heads[p.file]
+        if p.file != file {
+            if fd >= 0 { std.sys.Fs.close(move std.os.from_raw(fd)) ?? () }
+            fd = try { std.os.into_raw(move std.sys.Fs.open(w.paths[p.file], .ReadNonBlockNoFollow)?) } catch { _ => -1 }
+            file = p.file
+        }
+        let n = std.num.min(CHUNK, h.rows - p.chunk*CHUNK)
+        d.clear()
+        if fd >= 0 {
+            let f = std.os.from_raw(fd)
+            let _ = std.sys.Fs.read_at(f, h.size + p.chunk*CHUNK, n, mut d) ?? 0
+            let _ = std.os.into_raw(move f)
+        }
+        if d.len() != n || std.hash.xxh64(d.view_of(), VERSION) != h.sums[p.chunk] { pace.bad.store(p.file + 1, .Relaxed); break }
+        let v = d.view_of()
+        w.each(sh, p, { from, to, count => {
+            let out = sh.comp[to..(to + count)]
+            let have: [u8] = v[(2*from)..(2*(from + count))]
+            for i in 0..count { out[i].store(std.bytes.load_u16_le(have, 2*i), .Relaxed) }
+        } })
+    }
+    if fd >= 0 { std.sys.Fs.close(move std.os.from_raw(fd)) ?? () }
+}
+
+/// Where the run may go on, and up to where the ring has keys; 0 if no part is of use.
+priv fn load(all: std.sync.Shared<ds.layer.Shared>, s: Shape, desk: Desk, o: Load) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
+    let t0 = std.perf.now_ns()
+    loop {
+        if desk.marks.with({ m => m.stop[o.chat].load(.Acquire) }) != 0 { return (0, 0) }
+        let q: u64 = 0
+        let id: Vec<u8> = []
+        let dir = ""
+        let serials: Vec<u64> = []
+        let names: Vec<str> = []
+        let sizes: Vec<u64> = []
+        let limit: Vec<u64> = []
+        desk.index.with_mutex({ mut ix => {
+            id = ix.id.clone()
+            dir = ix.dir.clone()
+            let (most, at) = ix.find(o.toks, s.keep)
+            if at != NONE && most >= o.least {
+                q = most
+                ix.clock += 1
+                let k = at
+                let to = most
+                while k != NONE {
+                    serials.push(ix.parts[k].serial)
+                    names.push(ix.parts[k].name.clone())
+                    sizes.push(ix.parts[k].bytes)
+                    limit.push(to)
+                    ix.parts[k].used = ix.clock
+                    to = std.num.min(to, ix.parts[k].lo)
+                    k = ix.parts[k].parent
+                }
+            }
+        } })
+        if q == 0 { return (0, 0) }
+        let paths = ["$dir/$name$END" for name in names]
+        for p in paths { std.sys.Fs.set_times(p, .Now, .Now) ?? () }
+        let wrong = NONE
+        let why = ""
+        let heads: Vec<Head> = []
+        for i in 0..paths.len() {
+            let h = Head.read(paths[i], sizes[i], id)
+            if h.why == "" && (h.name != names[i] || !h.fits(s)) { h.why = "it does not have what its name says" }
+            if h.why != "" { wrong = i; why = h.why.clone(); break }
+            heads.push(move h)
+        }
+        let bytes: u64 = 0
+        if wrong == NONE {
+            let high = heads[0].high
+            let w = Work { paths: paths.clone(), heads, limit, same: o.same, chat: o.chat, pieces: [] }
+            all.with({ sh => {
+                for f in 0..w.heads.len() { for c in 0..w.heads[f].sums.len() {
+                    let some: u64 = 0
+                    w.each(sh, Piece { file: f, chunk: c }, { _, _, count => { some += count } })
+                    if some > 0 { w.pieces.push(Piece { file: f, chunk: c }); bytes += std.num.min(CHUNK, w.heads[f].rows - c*CHUNK) }
+                } }
+            } })
+            let first = w.heads[0].clone()
+            let me = Reader { all: all.share(), work: std.sync.Shared.new(move w), pace: std.sync.Shared.new(move Pace { next: std.sync.Atomic.new<u64>(0), bad: std.sync.Atomic.new<u64>(0) }), marks: desk.marks.share() }
+            let crew: Vec<std.sys.Thread<()>> = []
+            for i in 1..READERS {
+                if bytes <= i*CHUNK { break }
+                match std.sys.Thread.spawn(move me.share(), { move r => { r.run(); r.release() } }) {
+                    .Ok(t) => { crew.push(move t) },
+                    .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; arg.release() },
+                }
+            }
+            me.run()
+            for t in move crew { std.sys.Thread.join(move t) }
+            let hurt = me.pace.with({ p => p.bad.load(.Relaxed) })
+            me.release()
+            if hurt != 0 { wrong = hurt - 1; why = "its rows are damaged" }
+            else {
+                if desk.marks.with({ m => m.stop[o.chat].load(.Acquire) }) != 0 { return (0, 0) }
+                let d = piece(paths[0], first.size + first.rows, first.tail)
+                bytes += first.tail
+                if d.len() != first.tail || std.hash.xxh64(d.view_of(), VERSION) != first.tail_sum { wrong = 0; why = "its rings are damaged" }
+                else {
+                    desk.put(o.chat, move unpack(d.view_of(), s, first, o.toks[0..q].to_vec()))
+                    say("prefix store: loaded chat=${o.chat} tokens=$q kept=${o.same} parts=${paths.len()} bytes=$bytes us=${(std.perf.now_ns() - t0)/1000}")
+                    return (q, high)
+                }
+            }
+        }
+        // The saver may have replaced or dropped it meanwhile; then nothing is wrong.
+        let still = false
+        desk.index.with_mutex({ mut ix => {
+            let place = ix.place(serials[wrong])
+            still = place != NONE
+            if still {
+                let sizes = [p.bytes for p in ix.parts]
+                let at = [p.name.clone() for p in ix.parts]
+                for name in ix.cut(place) { for i in 0..at.len() { if at[i] == name { ix.others.push(Other { name: "$name$END", bytes: sizes[i], used: 0 }) } } }
+            }
+        } })
+        if still { say("prefix store: ignored ${names[wrong]}$END: $why") }
+    }
+}
+
+priv fn halves(d: [u8], mut at: u64, n: u64) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(n)
+    let v: [u8] = d[at..(at + 2*n)]
+    for i in 0..n { out.push(std.bytes.load_u16_le(v, 2*i)) }
+    at += 2*n
+    out
+}
+
+priv fn unpack(d: [u8], s: Shape, h: Head, toks: Vec<u64>) -> Kit {
+    let k = Kit.none()
+    k.toks = toks.clone()
+    let at: u64 = 0
+    k.ring.raw = halves(d, mut at, s.raw)
+    k.ring.st_kv = Vec.filled<f32>(s.layers*s.st, 0.0)
+    k.ring.st_sc = Vec.filled<f32>(s.layers*s.st, 0.0)
+    for l in s.owners { for i in 0..s.st { k.ring.st_kv[l*s.st + i] = std.f32.from_bits(std.bytes.load_u32_le(d, at)); at += 4 } }
+    for l in s.owners { for i in 0..s.st { k.ring.st_sc[l*s.st + i] = std.f32.from_bits(std.bytes.load_u32_le(d, at)); at += 4 } }
+    // Of another drafter, or none: the drafts begin anew, the tokens are the same.
+    if h.draft[0] == 0 || h.draft != s.draft { return k }
+    k.drafts.state = halves(d, mut at, s.draft[1])
+    k.drafts.win = halves(d, mut at, s.draft[2])
+    for i in 0..s.draft[3] { k.drafts.index.push(std.bytes.load_u32_le(d, at)); at += 4 }
+    k.drafts.low = h.held[0]
+    k.drafts.seen = h.held[1]
+    k.drafts.base = h.held[2]
+    k.drafts.full = true
+    k
+}
+
+/// Starts both threads, if there is a directory.
+pub fn start(on: bool, all: std.sync.Shared<ds.layer.Shared>, shape: Shape, move desk: Desk, move saves: std.sync.Channel<Save>, move loads: std.sync.Channel<Load>, move answers: std.sync.Sink<Loaded>, waker: std.sys.Waker) -> Vec<std.sys.Thread<()>>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
+    let crew: Vec<std.sys.Thread<()>> = []
+    let saver = Saver { all: all.share(), shape: shape.clone(), desk: desk.share(), orders: move saves }
+    let loader = Loader { all: all.share(), shape: shape.clone(), desk: move desk, orders: move loads, answers: move answers, waker: waker.share() }
+    if !on { saver.release(); loader.release(); return crew }
+    match std.sys.Thread.spawn(move saver, { move s => Saver.run(move s) }) {
+        .Ok(t) => { crew.push(move t) },
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; arg.release(); say("prefix store: cannot start the thread that saves") },
+    }
+    match std.sys.Thread.spawn(move loader, { move l => Loader.run(move l) }) {
+        .Ok(t) => { crew.push(move t) },
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; arg.release(); say("prefix store: cannot start the thread that loads"); std.sys.Process.exit(1) },
+    }
+    crew
+}

@@ -1,0 +1,306 @@
+namespace ds.parts;
+
+// A model in one GGUF file or in several. A split model is a set of files NAME-00001-of-00009.gguf
+// and so on. The first holds the metadata; every file lists only its own tensors and has the keys
+// split.no, split.count and split.tensors.count.
+//
+// A place in the model is one number: the part in the upper 16 bits, the offset in that file below.
+//
+// A stage needs the first part and those with its tensors. Others may be absent.
+
+pub const SHIFT: u64 = 48
+priv const TAIL: u64 = 20      // of "-00001-of-00009.gguf"
+
+pub struct Part {
+    head: Vec<u8>
+    info: gguf.Info
+    name: str
+    size: u64       // of the complete file
+}
+
+pub struct Parts {
+    files: Vec<i32>         // the open files by part; -1: absent
+    list: Vec<Part>         // of the same length; an absent part has an empty head
+    used: Vec<u64>          // bytes of the tensors asked for with span, by part
+}
+
+/// Appends len bytes at a place to into. False when the file ends before that.
+pub fn pread(files: [i32], at: u64, len: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let fd = std.os.from_raw(files[at >> SHIFT])
+    let want = into.len() + len
+    let left = len
+    let from = at & ((1 << SHIFT) - 1)
+    while left > 0 {
+        let got = std.sys.Fs.read_at(fd, from, left, mut into) ?? 0
+        if got == 0 { break }
+        left -= got
+        from += got
+    }
+    let _ = std.os.into_raw(move fd)
+    into.len() == want
+}
+
+/// Tells the kernel that len bytes at each place will be read soon.
+pub fn expect_reads(files: [i32], at: [u64], len: u64) needs { std.sys.Fs } {
+    for p in at {
+        let fd = std.os.from_raw(files[p >> SHIFT])
+        std.sys.advise_file(fd.borrow(), p & ((1 << SHIFT) - 1), len, .WillNeed) ?? ()
+        let _ = std.os.into_raw(move fd)
+    }
+}
+
+/// The header of a file of size bytes. cut: the file may end anywhere after its header.
+priv fn read_head(fd: i32, size: u64, what: str, cut: bool) -> Part needs { std.sys.Fs } fails { ds.BadModel } {
+    let want: u64 = 1 << 16
+    loop {
+        let head = std.bytes.Bytes.new()
+        let take = std.num.min(want, size)
+        if !pread([fd], 0, take, mut head) { fail ds.BadModel { what: "short header read of $what" } }
+        // A first part without tensors may end before the padding of its header.
+        let info = gguf.inspect(head.view_of(), if cut { 0u64 } else { size })
+        if !info.is_ok() && info.tensor_count == 0 { info = gguf.inspect(head.view_of(), 0) }
+        if info.is_ok() && (cut || info.tensor_count == 0 || info.data_offset <= take) {
+            let end: u64 = 0
+            let it = gguf.TensorIter.new(info)
+            while it.next(head.view_of()) is .Some(t) { end = std.num.max(end, t.offset + t.byte_len) }
+            let whole = if end == 0 { info.header_end } else { info.data_offset + (end + info.alignment - 1)/info.alignment*info.alignment }
+            return Part { head: head.into_vec(), info, name: what.clone(), size: whole }
+        }
+        if take == size { fail ds.BadModel { what: "$what is not a complete GGUF file" } }
+        want *= 2
+    }
+}
+
+priv fn five(v: u64) -> str {
+    let s = "$v"
+    while s.len() < 5 { s = "0$s" }
+    s
+}
+
+/// Numbers of the absent parts as people count them, from 1.
+pub fn Parts.absent(p: Parts) -> str {
+    let out = ""
+    for i in 0..p.files.len() { if p.files[i] < 0 { out = if out == "" { "${i + 1}" } else { "$out, ${i + 1}" } } }
+    out
+}
+
+/// The parts with tensors asked for so far, and the bytes of those.
+pub fn Parts.need(p: Parts) -> str {
+    let out = "1 (metadata"
+    if p.used[0] > 0 { out = "$out and ${p.used[0]/1024} KB" }
+    out = "$out)"
+    for i in 1..p.files.len() { if p.used[i] > 0 { out = "$out, ${i + 1} (${p.used[i]/1024} KB)" } }
+    out
+}
+
+/// Opens the model of which path is the only file or any part.
+pub fn Parts.open(path: str) -> Parts needs { std.sys.Fs } fails { ds.BadModel, std.sys.IoError } { open_all(path, false)? }
+
+/// The same when the files may be no more than their headers.
+pub fn Parts.open_heads(path: str) -> Parts needs { std.sys.Fs } fails { ds.BadModel, std.sys.IoError } { open_all(path, true)? }
+
+priv fn open_all(path: str, cut: bool) -> Parts needs { std.sys.Fs } fails { ds.BadModel, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    let size = std.sys.Fs.size(file) ?? 0
+    let fd = std.os.into_raw(move file)
+    let one = read_head(fd, size, path, cut)?
+    let count = (gguf.get_u16(one.head, "split.count") ?? 1).to_u64()
+    if count == 1 { return Parts { files: [fd], list: [one], used: [0] } }
+    let no = (gguf.get_u16(one.head, "split.no") ?? 65535).to_u64()
+    if no >= count { fail ds.BadModel { what: "$path says it is part ${no + 1} of $count" } }
+    let end = "-${five(no + 1)}-of-${five(count)}.gguf"
+    if !std.text.ends_with(path, end) { fail ds.BadModel { what: "$path is part ${no + 1} of $count, so its name must end in $end" } }
+    let bytes: [u8] = path
+    let stem = std.text.from_utf8_lossy(bytes[0..(bytes.len() - TAIL)])
+    let total = gguf.get_i32(one.head, "split.tensors.count") ?? -1
+    let files: Vec<i32> = []
+    let list: Vec<Part> = []
+    let seen: u64 = 0
+    for i in 0..count {
+        let name = "$stem-${five(i + 1)}-of-${five(count)}.gguf"
+        let long: u64 = 0
+        let raw: i32 = try {
+            let f = std.sys.Fs.open(name, .Read)?
+            long = std.sys.Fs.size(f) ?? 0
+            std.os.into_raw(move f)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .NotFound { -1 } else { -2 },
+        }
+        if raw == -2 { fail ds.BadModel { what: "cannot open $name" } }
+        if raw == -1 {
+            if i == 0 { fail ds.BadModel { what: "part 1, which holds the metadata, is missing: $name" } }
+            files.push(-1)
+            list.push(Part { head: [], info: gguf.inspect([], 0), name, size: 0 })
+            continue
+        }
+        let p = read_head(raw, long, name, cut)?
+        let its_no = (gguf.get_u16(p.head, "split.no") ?? 65535).to_u64()
+        let its_count = (gguf.get_u16(p.head, "split.count") ?? 0).to_u64()
+        let its_total = gguf.get_i32(p.head, "split.tensors.count") ?? -1
+        if its_no != i || its_count != count { fail ds.BadModel { what: "$name says it is part ${its_no + 1} of $its_count" } }
+        if its_total != total { fail ds.BadModel { what: "$name belongs to a model of $its_total tensors, the other parts to one of $total" } }
+        seen += p.info.tensor_count
+        files.push(raw)
+        list.push(p)
+    }
+    let out = Parts { files, list, used: Vec.filled<u64>(count, 0) }
+    let gone = out.absent()
+    if seen.to_i64() > total.to_i64() || (gone == "" && seen.to_i64() != total.to_i64()) {
+        fail ds.BadModel { what: "the parts have $seen tensors, the metadata says $total" }
+    }
+    out
+}
+
+/// Where a tensor is, if a part that is here has it.
+pub fn Parts.find(p: Parts, name: str) -> Option<ds.Tensor> fails { ds.BadModel } {
+    let found: Option<ds.Tensor> = .None
+    for i in 0..p.files.len() {
+        if p.files[i] < 0 { continue }
+        if gguf.find_tensor(p.list[i].head, p.list[i].info, name) is .Some(t) {
+            if gguf.tensor_data_span(p.list[i].info, t) is .Some(sp) {
+                if found.is_some() { fail ds.BadModel { what: "$name is in two parts" } }
+                found = .Some(ds.Tensor { at: (i << SHIFT) + sp.offset, len: sp.len, kind: t.elem_type, cols: t.dims[0],
+                                          rows: if t.n_dims > 1 { t.dims[1] } else { 1 } })
+            }
+        }
+    }
+    found
+}
+
+/// The same for a tensor this process needs.
+pub fn Parts.span(mut p: Parts, name: str) -> ds.Tensor fails { ds.BadModel } {
+    if p.find(name)? is .Some(t) {
+        p.used[t.at >> SHIFT] += t.len
+        return t
+    }
+    let gone = p.absent()
+    fail ds.BadModel { what: if gone == "" { "missing tensor $name" } else { "$name is not in the parts that are here; absent: $gone" } }
+}
+
+// ---- telling models apart ----
+
+/// Hash of the metadata without the split keys, so a split model and the whole file agree.
+pub fn Parts.print(p: Parts) -> [u8; 32] {
+    let head: [u8] = p.list[0].head
+    let hash = std.hash.Blake3.new()
+    let it = gguf.KvIter.new(p.list[0].info)
+    while it.next(head) is .Some(e) {
+        let key = head[e.key.offset..(e.key.offset + e.key.len)]
+        if std.text.from_utf8_lossy(key).starts_with("split.") { continue }
+        let end = gguf.skip_value(head, e.value_offset, e.value_type) ?? e.value_offset
+        let sizes = std.bytes.Bytes.new()
+        sizes.push_u64_le(key.len())
+        sizes.push_u32_le(e.value_type.to_u32())
+        sizes.push_u64_le(end - e.value_offset)
+        hash.update(sizes.view_of())
+        hash.update(key)
+        hash.update(head[e.value_offset..end])
+    }
+    hash.finish()
+}
+
+priv const PIECES: u64 = 16
+priv const PIECE: u64 = 512
+
+/// The k-th place of the sample of a tensor longer than the whole sample.
+priv fn place(t: ds.Tensor, k: u64) -> u64 { t.at + (t.len - PIECE)/(PIECES - 1)*k }
+
+/// A tensor to sample, or bytes [from, to) of it when to is not 0.
+pub struct Sample { name: str, from: u64, to: u64 }
+
+/// One number per entry: a hash of the tensor's name, type, shape and a fixed sample of its bytes:
+/// all of them up to 8 KB, else 16 pieces of 512 bytes spread from its start to its end. It does
+/// not depend on where the tensor is, so files that are split differently agree. 0 means
+/// unknown: the tensor is not here, or its sample is all zeros, as in a hole of a file that
+/// was fetched in part.
+pub fn Parts.marks(p: Parts, names: [Sample]) -> Vec<u64> needs { std.sys.Fs } fails { ds.BadModel } {
+    let spans: Vec<Option<ds.Tensor>> = []
+    let ahead: Vec<u64> = []
+    for n in names {
+        let found = p.find(n.name)?
+        if found is .Some(all) {
+            let t = if n.to == 0 { all } else { ds.Tensor { at: all.at + n.from, len: n.to - n.from, kind: all.kind, cols: all.cols, rows: all.rows } }
+            if n.to > all.len || n.from > n.to { fail ds.BadModel { what: "${n.name} is too small for its metadata" } }
+            found = .Some(t)
+            if t.len > PIECES*PIECE { for k in 0..PIECES { ahead.push(place(t, k)) } }
+        }
+        spans.push(found)
+    }
+    expect_reads(p.files, ahead, PIECE)
+    let out: Vec<u64> = []
+    for i in 0..names.len() {
+        let mark: u64 = 0
+        if spans[i] is .Some(t) {
+            let buf = std.bytes.Bytes.new()
+            let ok = true
+            if t.len <= PIECES*PIECE { ok = pread(p.files, t.at, t.len, mut buf) }
+            else { for k in 0..PIECES { ok = ok && pread(p.files, place(t, k), PIECE, mut buf) } }
+            if !ok { fail ds.BadModel { what: "short read of ${names[i].name}" } }
+            let any = false
+            for b in buf.view_of() { if b != 0 { any = true; break } }
+            if any {
+                buf.push_u64_le(t.len)
+                buf.push_u64_le(t.cols)
+                buf.push_u64_le(t.rows)
+                buf.push_u32_le(t.kind)
+                let text: [u8] = names[i].name
+                buf.push_u64_le(names[i].from)
+                buf.push_bytes(text)
+                mark = std.num.max(std.hash.xxh64(buf.view_of(), 0), 1u64)
+            }
+        }
+        out.push(mark)
+    }
+    out
+}
+
+// BLOOD_HUGEPAGES=report reads smaps once after packing. "collapse" also
+// asks Linux to promote already faulted pages before taking the snapshot.
+pub fn huge_mode() -> u64 needs { std.sys.Fs } {
+    let env = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/environ") ?? [])
+    for entry in env.split("\0") {
+        if entry == "BLOOD_HUGEPAGES=report" { return 1 }
+        if entry == "BLOOD_HUGEPAGES=collapse" { return 2 }
+    }
+    0
+}
+
+// Count each VMA once, and only if wholly inside weight storage. smaps
+// cannot attribute a partial VMA's huge pages to a particular allocation.
+pub fn weight_report(ranges: [[u64; 2]], total: u64) needs { std.sys.Fs } {
+    let raw: Vec<u8> = std.sys.Fs.read("/proc/self/smaps") ?? []
+    let anon: u64 = 0
+    let hugetlb: u64 = 0
+    let covered: u64 = 0
+    let weight = false
+    for line in std.text.from_utf8_lossy(raw).split("\n") {
+        let words = line.split(" ")
+        if words.len() == 0 { continue }
+        let field = words[0].clone()
+        if field == "AnonHugePages:" || field == "Private_Hugetlb:" || field == "Shared_Hugetlb:" {
+            if weight {
+                for word in words {
+                    let kb = std.num.parse_u64(word) ?? 0
+                    if field == "AnonHugePages:" { anon += kb } else { hugetlb += kb }
+                }
+            }
+        } else {
+            let ends = field.split("-")
+            if ends.len() != 2 { continue }
+            let lo = std.num.parse_u64_radix(ends[0],16) ?? 0
+            let hi = std.num.parse_u64_radix(ends[1],16) ?? 0
+            weight = false
+            for r in ranges {
+                if lo >= r[0] && hi <= r[1] && hi > lo {
+                    covered += hi-lo
+                    weight = true
+                    break
+                }
+            }
+        }
+    }
+    let stderr = std.os.from_raw(2)
+    let line: [u8] = "weights: smaps=${raw.len() > 0} AnonHugePages_MiB=${anon/1024} Hugetlb_MiB=${hugetlb/1024} covered_MiB=${covered/1048576} total_MiB=${total/1048576}\n"
+    std.sys.Fs.write_all(stderr, line) ?? ()
+    let _ = std.os.into_raw(move stderr)
+}

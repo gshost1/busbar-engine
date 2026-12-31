@@ -1,0 +1,163 @@
+// Inserted in a private copy of ds.layer. Only the projections are synthetic.
+priv fn context_step(m: ds.Model, li: u64, sh: Shared, mut ln: Lane, at: [Spot]) -> (u64, u64) {
+    let nt = at.len()
+    let dump: Vec<u8> = []
+//PREFIX
+    let fw = hp.rank + 3*hp.head + hp.idx_heads
+    let hw = hp.heads*hp.head
+    let qw = hw + hp.idx_heads*hp.idx_head
+    let split_query = true
+    let turns = [rope.turn(p.pos) for p in at]
+    if lane == 0 {
+        sh.jobs[HEADS*APART].store(0, .Relaxed)
+        for t in 0..nt {
+            for i in 0..6 { put(sh.f, sh.qb + t*qw + hw + i, 0.0) }
+            let off = if li == 24 { 2u64 } else if li == 28 { 4u64 } else { 0u64 }
+            put(sh.f, sh.qb + t*qw + hw + off, 512.0)
+            put(sh.f, sh.qb + t*qw + hw + off + 1, 1.0)
+            put(sh.f, sh.front + t*fw + fw - hp.idx_heads, 64.0)
+        }
+    }
+    meet(sh, mut ln)
+    let start = std.perf.now_ns()
+//INDEX
+    meet(sh, mut ln)
+    let mid = std.perf.now_ns()
+//ATTENTION
+    let end = std.perf.now_ns()
+    ln.work = move w
+    (mid - start, end - mid)
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let check = std.os.args()[0] == "check"
+        let lanes = std.tasks.Tasks.width()
+        for seed in 1..65 {
+            let q = [((i*seed + 7)%101).to_f32()/37.0 - 1.5 for i in 0..128]
+            let k = [((i*71 + seed)%97).to_f32()/31.0 - 1.5 for i in 0..128]
+            assert index_dot(q, k).to_bits() == ds.num.dot_ff(q, k, 128).to_bits()
+        }
+        let hp = ds.Hp {
+            layers: 40, n: 5120, vocab: 129280, ff: 2304, experts: 384, heads: 64, head: 512, rank: 1280, groups: 8, out_rank: 1024, window: 128,
+            idx_heads: 32, idx_head: 128, idx_top: 512, cand_src: 20, cand_blocks: 2048, cand_block: 8, sinkhorn: 20, hc_eps: 1e-6, eps: 1e-20, rot: 64,
+            rope_base: 10000.0, comp_base: 160000.0, yarn_factor: 16.0, ctx_orig: 65536, beta_fast: 32.0, beta_slow: 1.0, weights_scale: 1.5,
+            gram: 4, hashes: 8, row_width: 256, pad: 2,
+        }
+        let none = ds.Tensor { at: 0, len: 0, kind: 0, cols: 0, rows: 0 }
+        let layers: Vec<ds.Layer> = []
+        let wiring: Vec<ds.Wiring> = []
+        for i in 0..40 {
+            let ratio: u64 = if i < 2 { 0 } else if i < 20 { 2 } else { 1 }
+            let kv_src: i64 = if i < 2 { -1 } else if i < 20 { (2 + 6*((i - 2)/6)).to_i64() } else { 20 }
+            let topk_src = if i < 20 { kv_src } else { (i/4*4).to_i64() }
+            wiring.push(ds.Wiring { ratio, kv_src, topk_src })
+            layers.push(ds.Layer { ratio, kv_src, topk_src, t: [none; 33], orders: [], engram: if i == 1 || i == 14 { 0 } else { -1 } })
+        }
+        let data = std.bytes.Bytes.new()
+        for i in 0..64 { data.push_u32_le(0) }
+        let norm = ds.Tensor { at: data.len(), len: 4*hp.n, kind: ds.F32, cols: hp.n, rows: 1 }
+        for i in 0..hp.n { data.push_u32_le(0x3f800000) }
+        let head = ds.Tensor { at: data.len(), len: 2*hp.n*hp.vocab, kind: ds.BF16, cols: hp.n, rows: hp.vocab }
+        if check {
+            data.reserve(head.len)
+            let empty = Vec.filled<u8>(2*hp.n, 0)
+            for i in 0..hp.vocab {
+                if i == 99173 { data.push_u16_le(0x3f80); data.push_bytes(empty[2..empty.len()]) }
+                else { data.push_bytes(empty) }
+            }
+        }
+        let m = ds.Model { hp, first: 0, last: 40, data, layers, wiring, packs: [], files: [], print: [0u8; 32], need: "", owned: 0, held: 0,
+            embd: none, out_norm: norm, out: head, quick: [], head: ds.quick.FULL, engram_table: none,
+            engram_all: [], engram_mult: [], engram_offsets: [], engram_primes: [], engram_map: [] }
+        let cap: u64 = 409600
+        let plan = buffers(m, lanes, cap, 32, 1, 1)
+        let start = std.perf.now_ns()
+        let sh = Shared.with_chats(m, lanes, cap, 32, 1, 1)
+        let draft = ds.dspine.kept(m.hp, cap, 1)
+        let scratch = Vec.filled<u8>(draft, 1)
+        assert scratch[draft - 1] == 1
+        std.sys.Stdio.write_out("synthetic lanes=$lanes buffers=$plan incremental=${chat_bytes(m, lanes, cap, 32)} shared=${sh.size()} comp=${2*sh.comp.len()} draft=$draft allocation_ms=${(std.perf.now_ns()-start)/1000000}\n")?
+        for source in [2u64, 20] {
+            for row in 0..(cap/m.wiring[source].ratio) {
+                let base = sh.row(0, sh.slot[source], row)*640
+                let v = if row == 17 { 500000u64 } else { (row*7919)%409601 }
+                sh.comp[base + 512].store(ds.num.half((v/512).to_f32()), .Relaxed)
+                sh.comp[base + 513].store(ds.num.half((v%512).to_f32()), .Relaxed)
+                let v2 = if row == 17 { 500000u64 } else { 409601 - v }
+                sh.comp[base + 514].store(ds.num.half((v2/512).to_f32()), .Relaxed)
+                sh.comp[base + 515].store(ds.num.half((v2%512).to_f32()), .Relaxed)
+                sh.comp[base + 517].store(ds.num.half(if row == 17 { 8.0 } else { (row%3).to_f32() }), .Relaxed)
+                if row == 17 { sh.comp[base].store(ds.num.half(641.0), .Relaxed) }
+            }
+        }
+        let positions: Vec<u64> = if check { [65535,65536,131072,200000,409599] } else { [4095,65535,199999,399999] }
+        let ids = [i for i in 0..lanes]
+        let results = std.tasks.par_map(ids.view_of(), |id: u64| -> Vec<u64> {
+            let ln = Lane.new(m, sh, id, ds.dump.Probe.off())
+            let out: Vec<u64> = [ln.size()]
+            for pos in positions {
+                for nt in [1u64, 4, MAX_T] {
+                    if check && nt > 1 { continue }
+                    let at = [Spot { chat: 0, pos: pos + t + 1 - nt } for t in 0..nt]
+                    for li in [2u64, 20, 24] {
+                        let (idx, att) = context_step(m, li, sh, mut ln, at)
+                        let sum: u64 = 0
+                        for i in 0..512 { sum += (i + 1)*ln.sel[i].to_u64() }
+                        let blocks: u64 = 0
+                        if li == 20 { for i in 0..2048 { blocks += (i + 1)*ln.cand[i].to_u64() } }
+                        let token: u64 = 0
+                        for i in 0..(nt*64) {
+                            let x = get(sh.f, sh.att + i*512)
+                            assert x > 0.999 && x < 1.001
+                            if x > 0.5 { token += 1 }
+                        }
+                        if check {
+                            ln.x[0] = get(sh.f, sh.att)
+                            ln.pre[0] = 1.0
+                            token = exact_head(m, sh, mut ln, [], 0)
+                            assert token == 99173
+                        }
+                        for v in [pos, nt, li, idx/nt, att/nt, sum, blocks, token] { out.push(v) }
+                        meet(sh, mut ln)
+                    }
+                    if check {
+                        // Layer 28 has many equal scores at the cutoff. Compare every ID
+                        // against the original dense masked heap, including its initial k.
+                        let _ = context_step(m, 28, sh, mut ln, at)
+                        let dense = Vec.filled<f32>(pos+1, std.f32.from_bits(0xff800000))
+                        for b in ln.cand[0..2048] {
+                            let start = b.to_u64()*8
+                            for row in start..std.num.min(start+8, pos+1) {
+                                dense[row] = if row == 17 { 8.0 } else { (row%3).to_f32() }
+                            }
+                        }
+                        let expected = Vec.filled<i64>(512, 0)
+                        top_rows(dense, pos+1, 512, mut expected, 0)
+                        for j in 0..512 { assert expected[j] == ln.sel[j] }
+                        meet(sh, mut ln)
+                    }
+                }
+            }
+            out
+        })
+        let size = sh.size()
+        for r in results { size += r[0] }
+        assert size == plan
+        std.sys.Stdio.write_out("synthetic pos nt layer index_ns/t attention_ns/t rows blocks token_or_hits\n")?
+        let i: u64 = 1
+        while i < results[0].len() {
+            let r = results[0]
+            for lane in 1..lanes { for j in 5..8 { assert results[lane][i+j] == r[i+j] } }
+            std.sys.Stdio.write_out("sample ${r[i]} ${r[i+1]} ${r[i+2]} ${r[i+3]} ${r[i+4]} ${r[i+5]} ${r[i+6]} ${r[i+7]}\n")?
+            i += 8
+        }
+        if check {
+            for pos in positions {
+                let turn = rope_of(m, m.layers[20]).turn(pos)
+                for j in 0..32 { std.sys.Stdio.write_out("rope $pos $j ${turn.c[j]} ${turn.s[j]}\n")? }
+            }
+        }
+        0
+    }
+}

@@ -1,0 +1,752 @@
+namespace ds.eval;
+
+// `layer eval`: single-process multi-lane teacher-forced full-vocab KL/PPL evaluation,
+// optional FP16 reference logit dump/comparison, optional bottleneck activation dump (`P2AC`),
+// and optional greedy generation reusing the loaded weights.
+
+pub const USAGE: str = "usage: layer eval MODEL --prompts FILE [--wide LAYOUT]
+       [--dense exact|8|4|fast4|mixed|pair4|mix344] [--mix f32|bf16] [--experts SPEC]
+       [--engram-bits 8|4] [--engram-cache GB] [--fq SPEC]
+       [--write-ref PATH] [--ref PATH] [--act-dump PATH]
+       [--gen-prompts N] [--gen-steps S] [--out JSON_PATH]"
+
+priv struct Prompt {
+    name: str
+    toks: Vec<u64>
+}
+
+priv struct Opts {
+    model: str
+    prompts: str
+    wide: str
+    dense: str
+    mix: str
+    experts: str
+    engram_bits: str
+    engram_cache: u64
+    fq: str
+    write_ref: str
+    ref_path: str
+    act_dump: str
+    gen_prompts: u64
+    gen_steps: u64
+    out: str
+}
+
+priv struct GenOut {
+    name: str
+    tokens: Vec<u64>
+    steps: u64
+}
+
+priv struct EvalOut {
+    err: str
+    n_tokens: u64
+    nll_sum: f64
+    ref_nll_mean: f64
+    kls: Vec<f64>
+    kl_top64_sum: f64
+    pos01_kl_sum: f64
+    pos01_count: u64
+    pos2plus_kl_sum: f64
+    pos2plus_count: u64
+    top1_sum: u64
+    top5_sum: u64
+    sq_err_sum: f64
+    eval_ns: u64
+    gen_ns: u64
+    gen_toks: u64
+    gen: Vec<GenOut>
+}
+
+priv fn say(msg: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("eval: $msg") }
+
+priv fn parse_opts(args: [str]) -> std.Result<Opts, str> {
+    if args.len() < 1 { return .Err(USAGE.clone()) }
+    let o = Opts {
+        model: args[0].clone(),
+        prompts: "",
+        wide: "",
+        dense: "exact",
+        mix: "f32",
+        experts: "exact",
+        engram_bits: "8",
+        engram_cache: 0,
+        fq: "",
+        write_ref: "",
+        ref_path: "",
+        act_dump: "",
+        gen_prompts: 0,
+        gen_steps: 64,
+        out: "",
+    }
+    let has_gen_prompts = false
+    let has_gen_steps = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        let key = a.clone()
+        let val = ""
+        let eq: i64 = -1
+        let bytes: [u8] = a
+        for j in 0..bytes.len() {
+            if bytes[j] == 61 { eq = j.to_i64(); break } // '='
+        }
+        if eq >= 0 {
+            let p = eq.to_u64()
+            key = a[0..p].clone()
+            val = a[(p + 1)..a.len()].clone()
+            i += 1
+        } else {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
+            val = args[i + 1].clone()
+            i += 2
+        }
+        if key == "--prompts" { o.prompts = val }
+        else if key == "--wide" { o.wide = val }
+        else if key == "--dense" { o.dense = val }
+        else if key == "--mix" { o.mix = val }
+        else if key == "--experts" { o.experts = val }
+        else if key == "--engram-bits" { o.engram_bits = val }
+        else if key == "--engram-cache" {
+            let v = std.num.parse_u64(val) ?? 99999
+            if v > 4096 { return .Err("bad --engram-cache '$val'") }
+            o.engram_cache = v
+        }
+        else if key == "--fq" { o.fq = val }
+        else if key == "--write-ref" { o.write_ref = val }
+        else if key == "--ref" { o.ref_path = val }
+        else if key == "--act-dump" { o.act_dump = val }
+        else if key == "--gen-prompts" {
+            let v = std.num.parse_u64(val) ?? 999999
+            if v > 10000 { return .Err("bad --gen-prompts '$val'") }
+            o.gen_prompts = v
+            has_gen_prompts = true
+        }
+        else if key == "--gen-steps" {
+            let v = std.num.parse_u64(val) ?? 999999
+            if v > 16384 { return .Err("bad --gen-steps '$val'") }
+            o.gen_steps = v
+            has_gen_steps = true
+        }
+        else if key == "--out" { o.out = val }
+        else if key == "--head" {
+            if val != "full" { return .Err("eval requires --head full") }
+        }
+        else { return .Err("unknown option '$key'") }
+    }
+    if has_gen_steps && !has_gen_prompts { o.gen_prompts = 1 }
+    if o.prompts == "" { return .Err("--prompts is required") }
+    if o.write_ref != "" && o.ref_path != "" { return .Err("cannot specify both --write-ref and --ref") }
+    .Ok(o)
+}
+
+priv fn parse_prompts(text: str, vocab: u64) -> std.Result<Vec<Prompt>, str> {
+    let out: Vec<Prompt> = []
+    let id_col: u64 = 0
+    let ids_col: u64 = 3
+    let header_seen = false
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line == "" || line.starts_with("#") { continue }
+        let cols: Vec<str> = [c.trim() for c in line.split("\t")]
+        if !header_seen {
+            header_seen = true
+            let is_header = false
+            for c in 0..cols.len() {
+                if cols[c] == "prompt_ids" { ids_col = c; is_header = true }
+                if cols[c] == "id" || cols[c] == "name" { id_col = c; is_header = true }
+            }
+            if is_header { continue }
+            if cols.len() == 2 { id_col = 0; ids_col = 1 }
+        }
+        if cols.len() <= ids_col || cols.len() <= id_col { continue }
+        let name = cols[id_col].clone()
+        let toks: Vec<u64> = []
+        for s in cols[ids_col].split(",") {
+            let t = s.trim()
+            if t == "" { continue }
+            let id = std.num.parse_u64(t) ?? vocab
+            if id >= vocab { return .Err("prompt '$name': token $t >= vocab $vocab") }
+            toks.push(id)
+        }
+        if toks.len() >= 2 { out.push(Prompt { name, toks }) }
+    }
+    if out.len() == 0 { return .Err("no valid prompts with >= 2 tokens") }
+    .Ok(out)
+}
+
+// In-place heapsort for f64 slice (for exact kl_p95 / kl_max).
+priv fn sort_f64(mut a: [f64]) {
+    let n = a.len()
+    if n < 2 { return }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        sift_down(mut a, start, n)
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let tmp = a[0]; a[0] = a[end]; a[end] = tmp
+        sift_down(mut a, 0, end)
+    }
+}
+
+priv fn sift_down(mut a: [f64], root0: u64, end: u64) {
+    let root = root0
+    loop {
+        let child = 2*root + 1
+        if child >= end { break }
+        let swap = root
+        if a[swap] < a[child] { swap = child }
+        if child + 1 < end && a[swap] < a[child + 1] { swap = child + 1 }
+        if swap == root { break }
+        let tmp = a[root]; a[root] = a[swap]; a[swap] = tmp
+        root = swap
+    }
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let raw: [u8] = s
+    for b in raw {
+        if b == 34 { out.push_str("\\\"") }
+        else if b == 92 { out.push_str("\\\\") }
+        else if b == 10 { out.push_str("\\n") }
+        else if b == 13 { out.push_str("\\r") }
+        else if b == 9 { out.push_str("\\t") }
+        else { out.push_bytes([b]) }
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+priv fn fmt_f64(v: f64) -> str {
+    if v != v || v == std.f64.from_bits(0x7ff0000000000000) || v == std.f64.from_bits(0xfff0000000000000) {
+        return "null"
+    }
+    "$v"
+}
+
+// Compute FP64 NLL for candidate logits and optional full-vocab KL/top-k/RMSE vs FP16 reference logits.
+priv fn score_position(
+    cand_f: [std.sync.Atomic<u32>],
+    cand_base: u64,
+    vocab: u64,
+    target: u64,
+    pos_in_prompt: u64,
+    has_ref: bool,
+    ref_bytes: [u8],
+    ref_off: u64,
+    mut out: EvalOut
+) {
+    // Pass 1: max candidate logit and argmax, plus ref max/top-64 if has_ref.
+    let ninf = std.f64.from_bits(0xfff0000000000000)
+    let max_c = ninf
+    let best_c: u64 = 0
+    let max_r = ninf
+    let best_r: u64 = 0
+    let top_val = [ninf; 64]
+    let top_idx = [0u64; 64]
+    let k_top = std.num.min(64u64, vocab)
+
+    for v in 0..vocab {
+        let c = std.f32.from_bits(cand_f[cand_base + v].load(.Relaxed)).to_f64()
+        if c > max_c { max_c = c; best_c = v }
+        if has_ref {
+            let r = ds.num.wide(std.bytes.load_u16_le(ref_bytes, ref_off + 2*v))
+            if r > max_r { max_r = r; best_r = v }
+            if r > top_val[k_top - 1] {
+                let s = k_top - 1
+                while s > 0 && r > top_val[s - 1] {
+                    top_val[s] = top_val[s - 1]
+                    top_idx[s] = top_idx[s - 1]
+                    s -= 1
+                }
+                top_val[s] = r
+                top_idx[s] = v
+            }
+        }
+    }
+
+    // Pass 2: logsumexp for candidate and reference.
+    let sum_exp_c: f64 = 0.0
+    let sum_exp_r: f64 = 0.0
+    let sq_err: f64 = 0.0
+    for v in 0..vocab {
+        let c = std.f32.from_bits(cand_f[cand_base + v].load(.Relaxed)).to_f64()
+        sum_exp_c += std.f64.exp(c - max_c)
+        if has_ref {
+            let r = ds.num.wide(std.bytes.load_u16_le(ref_bytes, ref_off + 2*v))
+            sum_exp_r += std.f64.exp(r - max_r)
+            let d = c - r
+            sq_err += d * d
+        }
+    }
+    let log_z_c = max_c + std.f64.ln(sum_exp_c)
+    let c_tgt = std.f32.from_bits(cand_f[cand_base + target].load(.Relaxed)).to_f64()
+    out.nll_sum += log_z_c - c_tgt
+    out.n_tokens += 1
+
+    if has_ref {
+        let log_z_r = max_r + std.f64.ln(sum_exp_r)
+        out.sq_err_sum += sq_err
+
+        if best_c == best_r { out.top1_sum += 1 }
+        let in_top5 = false
+        let k5 = std.num.min(5u64, k_top)
+        for j in 0..k5 { if top_idx[j] == best_c { in_top5 = true; break } }
+        if in_top5 { out.top5_sum += 1 }
+
+        // Pass 3: exact full-vocab KL(P_ref || P_cand).
+        let kl: f64 = 0.0
+        for v in 0..vocab {
+            let r = ds.num.wide(std.bytes.load_u16_le(ref_bytes, ref_off + 2*v))
+            let c = std.f32.from_bits(cand_f[cand_base + v].load(.Relaxed)).to_f64()
+            let log_pr = r - log_z_r
+            let pr = std.f64.exp(log_pr)
+            kl += pr * (log_pr - (c - log_z_c))
+        }
+        if kl < 0.0 { kl = 0.0 }
+        out.kls.push(kl)
+        if pos_in_prompt <= 1 {
+            out.pos01_kl_sum += kl
+            out.pos01_count += 1
+        } else {
+            out.pos2plus_kl_sum += kl
+            out.pos2plus_count += 1
+        }
+
+        // Top-64 renormalized KL(P_ref_64 || P_cand_64).
+        let sr64: f64 = 0.0
+        let max_c64 = ninf
+        for j in 0..k_top {
+            sr64 += std.f64.exp(top_val[j] - max_r)
+            let cj = std.f32.from_bits(cand_f[cand_base + top_idx[j]].load(.Relaxed)).to_f64()
+            if cj > max_c64 { max_c64 = cj }
+        }
+        let sc64: f64 = 0.0
+        for j in 0..k_top {
+            let cj = std.f32.from_bits(cand_f[cand_base + top_idx[j]].load(.Relaxed)).to_f64()
+            sc64 += std.f64.exp(cj - max_c64)
+        }
+        let lzr64 = max_r + std.f64.ln(sr64)
+        let lzc64 = max_c64 + std.f64.ln(sc64)
+        let kl64: f64 = 0.0
+        for j in 0..k_top {
+            let rj = top_val[j]
+            let cj = std.f32.from_bits(cand_f[cand_base + top_idx[j]].load(.Relaxed)).to_f64()
+            let lpr = rj - lzr64
+            kl64 += std.f64.exp(lpr) * (lpr - (cj - lzc64))
+        }
+        if kl64 < 0.0 { kl64 = 0.0 }
+        out.kl_top64_sum += kl64
+    }
+}
+
+priv fn write_fd_raw(raw: i32, data: [u8]) -> bool needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
+    let ok = try { std.sys.Fs.write_all(fd, data)?; true } catch { _ => false }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+priv fn read_fd_raw(raw: i32, off: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
+    let got = try { std.sys.Fs.read_exact_at(fd, off, len)? } catch { _ => [] }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+priv fn run_engram(m: ds.Model, sh: ds.layer.Shared, mut ln: ds.layer.Lane, nothing: [u8], toks: [u64], pos: u64, nt: u64)
+        needs { std.sys.Fs } {
+    if sh.cache.on() {
+        if ln.id == 0 {
+            let rows = ds.layer.engram_plan(m, sh, toks, pos, nt, 0)
+            let _ = rows
+        }
+        ds.layer.engram_join(sh, mut ln)
+        ds.layer.engram_front_at(m, sh, mut ln, nothing, toks, pos, nt, nothing, 0, true)
+    } else {
+        let rows = ds.layer.engram_rows(m, toks, pos, nt) ?? std.bytes.Bytes.new()
+        ds.layer.engram_front(m, sh, mut ln, nothing, toks, pos, nt, rows.view_of())
+    }
+}
+
+/// Entry point for `layer eval ...`. `args` are the arguments after "eval".
+pub fn main(args: [str]) -> u8 needs { ds.pin.Placement, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let o = match parse_opts(args) {
+        .Ok(v) => v,
+        .Err(e) => { say(e); return 2 },
+    }
+    let dense = ds.dense_choice(o.dense)
+    if dense == 0xffffffff { say("bad --dense '${o.dense}'"); return 2 }
+    if o.mix == "bf16" { dense = ds.dense_mode(o.model, dense) | ds.MIX_BF }
+    else if o.mix != "f32" { say("bad --mix '${o.mix}'"); return 2 }
+    if o.engram_bits != "8" && o.engram_bits != "4" { say("--engram-bits is 8 or 4"); return 2 }
+    if o.engram_bits == "4" { dense = ds.dense_mode(o.model, dense) | ds.ENGRAM_4 }
+    if o.engram_cache > 0 { dense = ds.dense_mode(o.model, dense) | ds.ENGRAM_SPLIT }
+
+    let fq = try { ds.fq.FqPlan.parse(o.fq)? } catch {
+        ds.BadModel { what } => { say("bad --fq: $what"); return 2 },
+    }
+
+    let lanes = std.tasks.Tasks.width()
+    let tree = experts.Tree.parse(o.wide, lanes, o.wide != "", o.wide != "")
+    if o.wide != "" && tree.cpus.len() != lanes {
+        say("--wide needs $lanes distinct CPU numbers in 0..1023, comma-separated within L3 groups and / between groups")
+        return 2
+    }
+
+    let t_load0 = std.perf.now_ns()
+    let want = ds.Want { weights: true, embd: true, head_out: true, raw: false }
+    let m = try { ds.Model.configured_fq(o.model, 0, 0, want, false, ds.quick.FULL, o.experts, dense, fq)? } catch {
+        ds.BadModel { what } => { say("bad model: $what"); return 1 },
+        std.sys.IoError { .. } => { say("cannot read model"); return 1 },
+    }
+    let load_ns = std.perf.now_ns() - t_load0
+    let hp = m.hp
+    if ds.num.pair_kind(ds.dense_choice(o.dense)) {
+        let packed = 0u64
+        let weights = 0u64
+        for l in m.layers {
+            for i in [ds.T_Q_B,ds.T_OUT_A,ds.T_OUT_B] {
+                let t = l.t[i]
+                if ds.num.pair_kind(t.kind) { packed += t.len; weights += t.rows*t.cols }
+            }
+        }
+        say("dense packed=$packed weights=$weights")
+    }
+
+    let raw_prompts = try { std.sys.Fs.read(o.prompts)? } catch {
+        std.sys.IoError { .. } => { say("cannot read prompts file ${o.prompts}"); return 1 },
+    }
+    let prompts = match parse_prompts(std.text.from_utf8_lossy(raw_prompts), hp.vocab) {
+        .Ok(p) => p,
+        .Err(e) => { say("--prompts ${o.prompts}: $e"); return 2 },
+    }
+
+    let max_prompt: u64 = 0
+    let total_scored: u64 = 0
+    for p in prompts {
+        if p.toks.len() > max_prompt { max_prompt = p.toks.len() }
+        total_scored += p.toks.len() - 1
+    }
+    let max_pos = max_prompt + o.gen_steps + ds.layer.MAX_T + 1
+
+    let sh = ds.layer.Shared.with_chats(m, lanes, max_pos, 0, 1, ds.layer.MAX_T)
+    sh.tree = move tree
+    let engrams: u64 = 0
+    for l in m.layers { if l.engram >= 0 { engrams += 1 } }
+    if engrams > 0 && o.engram_cache > 0 {
+        sh.cache = ds.grams.Cache.open(o.engram_cache << 30, engrams, ds.layer.MAX_T, hp.gram - 1, (ds.HC + 1)*hp.n)
+    }
+
+    let write_ref_path = o.write_ref.clone()
+    let ref_path = o.ref_path.clone()
+    let act_dump_path = o.act_dump.clone()
+    let gen_n = std.num.min(o.gen_prompts, prompts.len())
+    let gen_steps = o.gen_steps
+    let nothing: Vec<u8> = []
+    let ids = [i for i in 0..lanes]
+
+    let results = std.tasks.par_map(ids.view_of(), |id: u64| -> EvalOut {
+        if sh.tree.cpus.len() > 0 {
+            let _ = ds.pin.pin(sh.tree.cpus[id])
+        }
+        let ln = ds.layer.Lane.new(m, sh, id, ds.dump.Probe.off())
+        if id == 0 && act_dump_path != "" {
+            ln.act_dump = ds.layer.ActDump.start(hp, total_scored)
+        }
+        let res = EvalOut {
+            err: "", n_tokens: 0, nll_sum: 0.0, ref_nll_mean: 0.0,
+            kls: [], kl_top64_sum: 0.0,
+            pos01_kl_sum: 0.0, pos01_count: 0, pos2plus_kl_sum: 0.0, pos2plus_count: 0,
+            top1_sum: 0, top5_sum: 0, sq_err_sum: 0.0,
+            eval_ns: 0, gen_ns: 0, gen_toks: 0, gen: [],
+        }
+
+        // Open reference file on lane 0 if requested.
+        let write_fd: i32 = -1
+        let read_fd: i32 = -1
+        let read_off: u64 = 40
+        if id == 0 && write_ref_path != "" {
+            let opened = try { std.os.into_raw(move std.sys.Fs.open(write_ref_path, std.sys.OpenHow.Truncate)?) } catch { _ => -1 }
+            if opened < 0 {
+                res.err = "cannot open --write-ref $write_ref_path"
+            } else {
+                let hdr = std.bytes.Bytes.with_capacity(40)
+                hdr.push_str("P2RF")
+                hdr.push_u32_le(2u32)
+                hdr.push_u64_le(hp.vocab)
+                hdr.push_u64_le(total_scored)
+                hdr.push_u64_le(prompts.len())
+                hdr.push_u64_le(0u64) // filled after scoring, before closing
+                if write_fd_raw(opened, hdr.view_of()) {
+                    write_fd = opened
+                } else {
+                    std.sys.Fs.close_quiet(std.os.from_raw(opened))
+                    res.err = "cannot write header to --write-ref $write_ref_path"
+                }
+            }
+        }
+        if id == 0 && ref_path != "" {
+            let opened = try { std.os.into_raw(move std.sys.Fs.open(ref_path, std.sys.OpenHow.Read)?) } catch { _ => -1 }
+            if opened < 0 {
+                res.err = "cannot open --ref $ref_path"
+            } else {
+                let hdr = read_fd_raw(opened, 0, 40)
+                if hdr.len() != 40 || hdr[0] != 80 || hdr[1] != 50 || hdr[2] != 82 || hdr[3] != 70 {
+                    std.sys.Fs.close_quiet(std.os.from_raw(opened))
+                    res.err = "bad magic in --ref $ref_path"
+                } else {
+                    let ver = std.bytes.load_u32_le(hdr, 4)
+                    let rv = std.bytes.load_u64_le(hdr, 8)
+                    let rn = std.bytes.load_u64_le(hdr, 16)
+                    if ver != 2 || std.bytes.load_u64_le(hdr, 24) != prompts.len() || rv != hp.vocab || rn != total_scored {
+                        std.sys.Fs.close_quiet(std.os.from_raw(opened))
+                        res.err = "--ref header mismatch: ver=$ver vocab=$rv (want ${hp.vocab}) n_tokens=$rn (want $total_scored)"
+                    } else {
+                        res.ref_nll_mean = std.f64.from_bits(std.bytes.load_u64_le(hdr, 32))
+                        read_fd = opened
+                    }
+                }
+            }
+        }
+
+        // Propagate any open error to all lanes via sh.f[0].
+        if id == 0 {
+            sh.f[0].store(if res.err == "" { 0u32 } else { 1u32 }, .Relaxed)
+        }
+        ds.layer.engram_join(sh, mut ln)
+        if sh.f[0].load(.Relaxed) != 0 {
+            if write_fd >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(write_fd)) }
+            if read_fd >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(read_fd)) }
+            return res
+        }
+
+        let write_buf = if id == 0 && write_fd >= 0 { Vec.filled<u8>(ds.layer.MAX_T * hp.vocab * 2, 0) } else { [] }
+        let t_eval0 = std.perf.now_ns()
+
+        // 1. Teacher-forced scoring pass over all prompts.
+        for pi in 0..prompts.len() {
+            let p = prompts[pi]
+            ln.reset()
+            let score_len = p.toks.len() - 1
+            let pos: u64 = 0
+            while pos < score_len {
+                let nt = std.num.min(ds.layer.MAX_T, score_len - pos)
+                ds.layer.embed(m, mut ln, p.toks, pos, nt)
+                run_engram(m, sh, mut ln, nothing, p.toks, pos, nt)
+                for li in 0..(m.last - m.first) {
+                    ds.layer.layer(m, li, sh, mut ln, nothing, pos, nt)
+                }
+                if id == 0 && ln.act_dump.active {
+                    ln.act_dump.advance(nt)
+                }
+                let ts = [k for k in 0..nt]
+                let _ = ds.layer.exact_heads(m, sh, mut ln, nothing, ts)
+                if id == 0 {
+                    if write_fd >= 0 {
+                        let bytes_n = nt * hp.vocab * 2
+                        for k in 0..nt {
+                            let base = sh.vocab + k*hp.vocab
+                            let dst = k * hp.vocab * 2
+                            for r in 0..hp.vocab {
+                                let v = std.f32.from_bits(sh.f[base + r].load(.Relaxed))
+                                std.bytes.store_u16_le_slice(mut write_buf, dst + 2*r, ds.num.half(v))
+                            }
+                        }
+                        if !write_fd_raw(write_fd, write_buf[0..bytes_n]) && res.err == "" {
+                            res.err = "short write to --write-ref"
+                        }
+                    }
+                    let ref_chunk: Vec<u8> = []
+                    if read_fd >= 0 {
+                        let bytes_n = nt * hp.vocab * 2
+                        let got = read_fd_raw(read_fd, read_off, bytes_n)
+                        if got.len() != bytes_n {
+                            if res.err == "" { res.err = "short read from --ref" }
+                        } else {
+                            ref_chunk = got
+                            read_off += bytes_n
+                        }
+                    }
+                    if res.err == "" {
+                        for k in 0..nt {
+                            score_position(
+                                sh.f, sh.vocab + k*hp.vocab, hp.vocab,
+                                p.toks[pos + k + 1], pos + k,
+                                read_fd >= 0, ref_chunk, k * hp.vocab * 2,
+                                mut res
+                            )
+                        }
+                    }
+                }
+                // Keep all lanes synchronized before the next chunk overwrites sh.f.
+                ds.layer.engram_join(sh, mut ln)
+                pos += nt
+            }
+        }
+        res.eval_ns = std.perf.now_ns() - t_eval0
+
+        if write_fd >= 0 {
+            let fd = std.os.from_raw(write_fd)
+            let mean = std.bytes.Bytes.with_capacity(8)
+            mean.push_u64_le((res.nll_sum / std.num.max(res.n_tokens, 1u64).to_f64()).to_bits())
+            let written = std.sys.Fs.write_at(fd, 32, mean.view_of()) ?? 0
+            if written != 8 { res.err = "cannot finalize P2RF mean NLL" }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        if read_fd >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(read_fd)) }
+
+        if id == 0 && act_dump_path != "" && ln.act_dump.active {
+            let ok = try { ln.act_dump.write(act_dump_path, hp)?; true } catch { _ => false }
+            if !ok && res.err == "" { res.err = "cannot write --act-dump $act_dump_path" }
+            ln.act_dump.active = false
+        }
+
+        // 2. Optional greedy decode phase reusing loaded weights.
+        if gen_n > 0 && gen_steps > 0 {
+            let t_gen0 = std.perf.now_ns()
+            for pi in 0..gen_n {
+                let p = prompts[pi]
+                ln.reset()
+                let toks: Vec<u64> = [p.toks[j] for j in 0..p.toks.len()]
+                let made: Vec<u64> = []
+                let pos: u64 = 0
+                for step in 0..gen_steps {
+                    let next: u64 = 0
+                    while pos < toks.len() {
+                        let nt = std.num.min(ds.layer.MAX_T, toks.len() - pos)
+                        ds.layer.embed(m, mut ln, toks, pos, nt)
+                        run_engram(m, sh, mut ln, nothing, toks, pos, nt)
+                        for li in 0..(m.last - m.first) {
+                            ds.layer.layer(m, li, sh, mut ln, nothing, pos, nt)
+                        }
+                        if pos + nt == toks.len() {
+                            next = ds.layer.exact_heads(m, sh, mut ln, nothing, [nt - 1])[0]
+                        }
+                        pos += nt
+                    }
+                    toks.push(next)
+                    made.push(next)
+                }
+                if id == 0 {
+                    res.gen_toks += made.len()
+                    res.gen.push(GenOut { name: p.name.clone(), tokens: made, steps: gen_steps })
+                }
+            }
+            res.gen_ns = std.perf.now_ns() - t_gen0
+        }
+
+        res
+    })
+
+    let r = results[0]
+    if r.err != "" {
+        say(r.err)
+        return 1
+    }
+
+    let load_s = load_ns.to_f64() / 1.0e9
+    let eval_s = r.eval_ns.to_f64() / 1.0e9
+    let gen_s = r.gen_ns.to_f64() / 1.0e9
+    let gen_tok_s = if gen_s > 0.0 && r.gen_toks > 0 { r.gen_toks.to_f64() / gen_s } else { 0.0 }
+    let n_tok = std.num.max(r.n_tokens, 1u64).to_f64()
+    let nll_mean = r.nll_sum / n_tok
+    let ppl = std.f64.exp(nll_mean)
+
+    let has_ref = o.ref_path != ""
+    let delta_nll_s = "null"
+    let delta_ppl_s = "null"
+    let kl_mean_s = "null"
+    let kl_p95_s = "null"
+    let kl_max_s = "null"
+    let kl_top64_s = "null"
+    let pos01_kl_s = "null"
+    let pos2plus_kl_s = "null"
+    let top1_s = "null"
+    let top5_s = "null"
+    let rmse_s = "null"
+
+    if has_ref && r.kls.len() > 0 {
+        let ref_nll_mean = r.ref_nll_mean
+        let ref_ppl = std.f64.exp(ref_nll_mean)
+        let delta_nll = nll_mean - ref_nll_mean
+        let delta_ppl = ppl - ref_ppl
+        let kls = [v for v in r.kls]
+        let kl_sum: f64 = 0.0
+        for v in kls { kl_sum += v }
+        let kl_mean = kl_sum / kls.len().to_f64()
+        sort_f64(mut kls)
+        let p95_idx = std.num.min(kls.len() - 1, (95 * kls.len()) / 100)
+        let kl_p95 = kls[p95_idx]
+        let kl_max = kls[kls.len() - 1]
+        let kl_top64 = r.kl_top64_sum / n_tok
+        let pos01_kl = if r.pos01_count > 0 { r.pos01_kl_sum / r.pos01_count.to_f64() } else { 0.0 }
+        let pos2plus_kl = if r.pos2plus_count > 0 { r.pos2plus_kl_sum / r.pos2plus_count.to_f64() } else { 0.0 }
+        let top1 = r.top1_sum.to_f64() / n_tok
+        let top5 = r.top5_sum.to_f64() / n_tok
+        let rmse = std.f64.sqrt(r.sq_err_sum / (n_tok * hp.vocab.to_f64()))
+
+        delta_nll_s = fmt_f64(delta_nll)
+        delta_ppl_s = fmt_f64(delta_ppl)
+        kl_mean_s = fmt_f64(kl_mean)
+        kl_p95_s = fmt_f64(kl_p95)
+        kl_max_s = fmt_f64(kl_max)
+        kl_top64_s = fmt_f64(kl_top64)
+        pos01_kl_s = fmt_f64(pos01_kl)
+        pos2plus_kl_s = fmt_f64(pos2plus_kl)
+        top1_s = fmt_f64(top1)
+        top5_s = fmt_f64(top5)
+        rmse_s = fmt_f64(rmse)
+    }
+
+    let mode_str = "dense=${o.dense},mix=${o.mix},experts=${o.experts},engram=${o.engram_bits}b"
+    if o.fq != "" { mode_str = "$mode_str,fq=${o.fq}" }
+
+    let js = std.bytes.Bytes.new()
+    js.push_str("{\n")
+    js.push_str("  \"mode\": \"${json_escape(mode_str)}\",\n")
+    js.push_str("  \"n_prompts\": ${prompts.len()},\n")
+    js.push_str("  \"n_tokens\": ${r.n_tokens},\n")
+    js.push_str("  \"load_s\": ${fmt_f64(load_s)},\n")
+    js.push_str("  \"eval_s\": ${fmt_f64(eval_s)},\n")
+    js.push_str("  \"gen_s\": ${fmt_f64(gen_s)},\n")
+    js.push_str("  \"gen_tok_s\": ${fmt_f64(gen_tok_s)},\n")
+    js.push_str("  \"nll_mean\": ${fmt_f64(nll_mean)},\n")
+    js.push_str("  \"ppl\": ${fmt_f64(ppl)},\n")
+    js.push_str("  \"delta_nll\": $delta_nll_s,\n")
+    js.push_str("  \"delta_ppl\": $delta_ppl_s,\n")
+    js.push_str("  \"kl_mean\": $kl_mean_s,\n")
+    js.push_str("  \"kl_p95\": $kl_p95_s,\n")
+    js.push_str("  \"kl_max\": $kl_max_s,\n")
+    js.push_str("  \"kl_top64_mean\": $kl_top64_s,\n")
+    js.push_str("  \"pos01_kl_mean\": $pos01_kl_s,\n")
+    js.push_str("  \"pos2plus_kl_mean\": $pos2plus_kl_s,\n")
+    js.push_str("  \"top1_agree\": $top1_s,\n")
+    js.push_str("  \"top5_agree\": $top5_s,\n")
+    js.push_str("  \"logit_rmse\": $rmse_s,\n")
+    js.push_str("  \"gen_prompts\": [")
+    for gi in 0..r.gen.len() {
+        let g = r.gen[gi]
+        if gi > 0 { js.push_str(",") }
+        js.push_str("\n    {\"name\": \"${json_escape(g.name)}\", \"steps\": ${g.steps}, \"tokens\": [")
+        for ti in 0..g.tokens.len() {
+            if ti > 0 { js.push_str(",") }
+            js.push_str("${g.tokens[ti]}")
+        }
+        js.push_str("]}")
+    }
+    if r.gen.len() > 0 { js.push_str("\n  ") }
+    js.push_str("]\n}\n")
+
+    if o.out != "" {
+        std.sys.Fs.write(o.out, js.into_vec())?
+    } else {
+        std.sys.Stdio.write_out(std.text.from_utf8_lossy(js.view_of()))?
+    }
+    std.sys.Stdio.eprintln("eval: mode=$mode_str prompts=${prompts.len()} tokens=${r.n_tokens} ppl=${fmt_f64(ppl)} dPPL=$delta_ppl_s kl=$kl_mean_s top1=$top1_s gen_tok_s=${fmt_f64(gen_tok_s)}")
+    0
+}

@@ -1,0 +1,155 @@
+namespace ds.dump;
+
+// Reads the files written by tests/ds1214_dump.cpp ("BBDUMP2") and compares values the Blood
+// layer computed with the reference graph node of the same name, bit by bit. Nothing is
+// tolerated: a difference is counted and reported with its size.
+
+@derive(Copy)
+priv struct Rec { name_at: u64, name_len: u64, kind: u8, at: u64, len: u64 }
+
+pub struct Probe {
+    on: bool
+    recs: Vec<Rec>
+    lines: Vec<str>
+    checked: u64    // nodes compared
+    bad: u64        // nodes with any differing value
+    values: u64
+    worst: f32      // largest absolute difference seen
+}
+
+pub fn Probe.off() -> Probe {
+    Probe { on: false, recs: [], lines: [], checked: 0, bad: 0, values: 0, worst: 0.0 }
+}
+
+priv fn text(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+
+pub fn Probe.index(d: [u8]) -> Probe {
+    let recs: Vec<Rec> = []
+    let ok = d.len() >= 8 && d[0] == 66 && d[1] == 66 && d[2] == 68 && d[6] == 50
+    let at: u64 = 8
+    while ok && at < d.len() {
+        let name_len = text(d, at)
+        let name_at = at + 4
+        at = name_at + name_len
+        at += 4 + text(d, at)
+        let kind_len = text(d, at)
+        let k0 = d[at + 4]
+        let k1 = d[at + 5]
+        // f32 0, f16 1, i32 2, i64 3, bf16 4, u16 5
+        let kind: u8 = if k0 == 102 { if k1 == 51 { 0 } else { 1 } } else if k0 == 105 { if k1 == 51 { 2 } else { 3 } }
+            else if k0 == 98 { 4 } else { 5 }
+        at += 4 + kind_len
+        let sources = text(d, at)
+        at += 4
+        for s in 0..sources { at += 4 + text(d, at) }
+        at += 64 + 32
+        let len = std.bytes.load_u64_le(d, at)
+        at += 8
+        recs.push(Rec { name_at, name_len, kind, at, len })
+        at += len
+    }
+    Probe { on: ok, recs, lines: [], checked: 0, bad: 0, values: 0, worst: 0.0 }
+}
+
+priv fn find(p: Probe, d: [u8], name: str, nth: u64) -> Rec {
+    let want: [u8] = name
+    let seen: u64 = 0
+    for r in p.recs {
+        if r.name_len != want.len() { continue }
+        let same = true
+        for i in 0..r.name_len {
+            if d[r.name_at + i] != want[i] { same = false; break }
+        }
+        if !same { continue }
+        if seen == nth { return r }
+        seen += 1
+    }
+    Rec { name_at: 0, name_len: 0, kind: 0, at: 0, len: 0 }
+}
+
+priv fn missing(mut p: Probe, name: str, nth: u64, why: str) {
+    p.checked += 1
+    p.bad += 1
+    p.lines.push("MISSING $name#$nth: $why")
+}
+
+priv fn verdict(mut p: Probe, name: str, nth: u64, n: u64, diff: u64, first: u64, got: f32, want: f32, max: f32) {
+    p.checked += 1
+    p.values += n
+    if diff == 0 { return }
+    p.bad += 1
+    if max > p.worst { p.worst = max }
+    p.lines.push("DIFF $name#$nth: $diff of $n values differ, largest |difference| $max, first at $first: got $got want $want")
+}
+
+/// Compares floats with the nth node called name (f32, or f16/bf16 widened exactly).
+pub fn f32s(mut p: Probe, d: [u8], name: str, nth: u64, got: [f32], n: u64) {
+    compare(mut p, d, name, nth, got, n, true)
+}
+
+/// The same for the first n values of a node that may hold more (rows the reference computes
+/// for cells nobody can see).
+pub fn f32s_head(mut p: Probe, d: [u8], name: str, nth: u64, got: [f32], n: u64) {
+    compare(mut p, d, name, nth, got, n, false)
+}
+
+/// Number of values in the nth node called name, 0 if there is none.
+pub fn count(p: Probe, d: [u8], name: str, nth: u64) -> u64 {
+    if !p.on { return 0 }
+    let r = find(p, d, name, nth)
+    r.len / (if r.kind == 0 || r.kind == 2 { 4u64 } else if r.kind == 3 { 8u64 } else { 2u64 })
+}
+
+priv fn compare(mut p: Probe, d: [u8], name: str, nth: u64, got: [f32], n: u64, whole: bool) {
+    if !p.on { return }
+    let r = find(p, d, name, nth)
+    let size: u64 = if r.kind == 0 { 4 } else { 2 }
+    if (whole && r.len != n * size) || r.len < n * size || r.kind == 2 || r.kind == 3 { missing(mut p, name, nth, "have $n values, node has ${r.len} bytes"); return }
+    let diff: u64 = 0
+    let first: u64 = 0
+    let g0: f32 = 0.0
+    let w0: f32 = 0.0
+    let max: f32 = 0.0
+    for i in 0..n {
+        let want = if r.kind == 0 { std.f32.from_bits(std.bytes.load_u32_le(d, r.at + 4*i)) }
+            else if r.kind == 1 { ds.num.unhalf(std.bytes.load_u16_le(d, r.at + 2*i)) }
+            else { ds.num.unbf(std.bytes.load_u16_le(d, r.at + 2*i)) }
+        if want.to_bits() != got[i].to_bits() {
+            if diff == 0 { first = i; g0 = got[i]; w0 = want }
+            diff += 1
+            let delta = std.f32.abs(want - got[i])
+            if delta > max || delta != delta { max = delta }
+        }
+    }
+    verdict(mut p, name, nth, n, diff, first, g0, w0, max)
+}
+
+/// Compares integers with the nth node called name (i32, i64 or u16).
+pub fn ints(mut p: Probe, d: [u8], name: str, nth: u64, got: [i64], n: u64) {
+    if !p.on { return }
+    let r = find(p, d, name, nth)
+    let size: u64 = if r.kind == 2 { 4 } else if r.kind == 3 { 8 } else { 2 }
+    if r.len != n * size || r.kind == 0 { missing(mut p, name, nth, "have $n values, node has ${r.len} bytes"); return }
+    let diff: u64 = 0
+    let first: u64 = 0
+    let g0: i64 = 0
+    let w0: i64 = 0
+    for i in 0..n {
+        let want = if r.kind == 2 { std.bytes.load_i32_le(d, r.at + 4*i).to_i64() }
+            else if r.kind == 3 { std.bytes.load_i64_le(d, r.at + 8*i) }
+            else { std.bytes.load_u16_le(d, r.at + 2*i).to_i64() }
+        if want != got[i] {
+            if diff == 0 { first = i; g0 = got[i]; w0 = want }
+            diff += 1
+        }
+    }
+    verdict(mut p, name, nth, n, diff, first, g0.to_f32(), w0.to_f32(), 0.0)
+}
+
+/// Reads the nth node called name as floats (for values the caller wants to substitute).
+pub fn read(p: Probe, d: [u8], name: str, nth: u64, mut out: [f32], n: u64) -> bool {
+    let r = find(p, d, name, nth)
+    if r.kind != 0 || r.len != 4*n { return false }
+    for i in 0..n { out[i] = std.f32.from_bits(std.bytes.load_u32_le(d, r.at + 4*i)) }
+    true
+}

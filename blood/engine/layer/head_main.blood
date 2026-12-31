@@ -1,0 +1,141 @@
+namespace ds.head_main;
+
+// The output head alone, full and short in turn, on a real output matrix and stand-in states.
+//   head MATRIX NORM ROUNDS [PAUSE-MS]     MATRIX: rows of output.weight, BF16. NORM: output_norm.weight, F32.
+// A state is noise with a few large entries, pulled towards 40 rows of the matrix by a strength that
+// differs from state to state, so that some have a clear winner and some a crowd. They are no states of
+// the model: how often the short head is wrong there only a run with BLOOD_HEAD=check can tell.
+
+priv const N: u64 = 5120
+priv const MOST: u64 = 8
+
+@overflow(wrap)
+priv fn next(mut s: u64) -> f32 {
+    // Twelve uniform numbers, nearly a normal one.
+    let sum: f32 = -6.0
+    for i in 0..12 { s = s ^ (s << 13); s = s ^ (s >> 7); s = s ^ (s << 17); sum += (s >> 40).to_f32()/16777216.0 }
+    sum
+}
+
+@overflow(wrap)
+priv fn state(d: [u8], rows: u64, number: u64, mut out: [f32]) {
+    let s = (number + 1)*0x9e3779b97f4a7c15
+    for i in 0..N { out[i] = next(mut s)*(if i % 1709 == number % 1709 { 15.0f32 } else { 1.0 }) }
+    let pull = 0.06 + 0.14*(number % 16).to_f32()/16.0
+    let decay = 0.3 + 0.5*(number % 5).to_f32()/5.0
+    for j in 0..40 {
+        let _ = next(mut s)
+        let at = 2*N*((s >> 20) % rows)
+        let sum: f32 = 0.0
+        for i in 0..N { let v = ds.num.wbf(d, at + 2*i); sum += v*v }
+        let k = pull*ds.moe.exp(-decay*ds.libm.logf((j + 1).to_f32()))*std.f32.sqrt(N.to_f32()/sum)
+        for i in 0..N { out[i] += k*ds.num.wbf(d, at + 2*i) }
+    }
+}
+
+priv fn rest(ns: u64) { let a = std.perf.now_ns(); while std.perf.now_ns() - a < ns { } }
+
+/// The value a share of them stays below, in ms.
+priv fn low(v: Vec<u64>, tenths: u64) -> f64 {
+    let a = v.clone()
+    for i in 1..a.len() { let j = i; while j > 0 && a[j - 1] > a[j] { let t = a[j]; a[j] = a[j - 1]; a[j - 1] = t; j -= 1 } }
+    a[a.len()*tenths/10].to_f64()/1000000.0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 3 && args.len() != 4 { std.sys.Stdio.eprintln("usage: head MATRIX NORM ROUNDS [PAUSE-MS]"); return 2 }
+        let rounds = std.num.parse_u64(args[2]) ?? 20
+        // Rest before each measurement: a rented machine may take its cores back after a burst of work.
+        let pause = if args.len() > 3 { 1000000*(std.num.parse_u64(args[3]) ?? 0) } else { 0u64 }
+        let data = std.bytes.Bytes.new()
+        let matrix = std.sys.Fs.read(args[0])?
+        let rows = matrix.len()/(2*N)
+        data.reserve(matrix.len() + 4*N)
+        data.push_bytes(matrix)
+        matrix = []
+        data.push_bytes(std.sys.Fs.read(args[1])?)
+        assert data.len() == 2*N*rows + 4*N
+        let none = ds.Tensor { at: 0, len: 0, kind: 0, cols: 0, rows: 0 }
+        let hp = ds.Hp {
+            layers: 0, n: N, vocab: rows, ff: 2304, experts: 384, heads: 64, head: 512, rank: 1280, groups: 8, out_rank: 1024, window: 128,
+            idx_heads: 32, idx_head: 128, idx_top: 512, cand_src: -1, cand_blocks: 0, cand_block: 8, sinkhorn: 20, hc_eps: 1e-6, eps: 1e-20, rot: 64,
+            rope_base: 10000.0, comp_base: 160000.0, yarn_factor: 16.0, ctx_orig: 65536, beta_fast: 32.0, beta_slow: 1.0, weights_scale: 1.5,
+            gram: 4, hashes: 8, row_width: 256, pad: 0,
+        }
+        let out = ds.Tensor { at: 0, len: 2*N*rows, kind: ds.BF16, cols: N, rows }
+        let t0 = std.perf.now_ns()
+        let quick = ds.quick.build(data.view_of(), out)
+        let lanes = std.tasks.Tasks.width()
+        std.sys.Stdio.write_out("$rows rows, $lanes lanes, short copies ${quick.len()/1000000} MB of ${out.len/1000000} MB, made in ${(std.perf.now_ns() - t0)/1000000} ms\n")?
+        // Two models that share nothing but the numbers would take the matrix twice: only head differs here.
+        let m = ds.Model { hp, first: 0, last: 0, data, layers: [], wiring: [], packs: [], files: [], print: [0u8; 32], need: "", owned: 0, held: 0,
+            embd: none, out_norm: ds.Tensor { at: 2*N*rows, len: 4*N, kind: ds.F32, cols: N, rows: 1 }, out, quick, head: ds.quick.SHORT, engram_table: none,
+            engram_all: [], engram_mult: [], engram_offsets: [], engram_primes: [], engram_map: [] }
+        let sh = ds.layer.Shared.with_chats(m, lanes, 64, 0, 1, MOST)
+        // The same for the full head, which is what a run compared with a dump gets.
+        let whole = ds.layer.Shared.new(m, lanes, 64, 0)
+        whole.all_scores = true
+        let states = Vec.filled<f32>(rounds*MOST*N, 0.0)
+        std.tasks.par_for_chunks_mut(mut states, N, |i: u64, mut part: [f32]| -> () { state(m.data.view_of(), rows, i, mut part) })
+        let ids = [i for i in 0..lanes]
+        let sizes = [1u64, 2, 4, 8]
+        let sums = std.tasks.par_map(ids.view_of(), |id: u64| -> (Vec<Vec<u64>>, u64, Vec<u64>) {
+            let ln = ds.layer.Lane.new(m, sh, id, ds.dump.Probe.off())
+            for i in 0..ln.pre.len() { ln.pre[i] = 0.25 }
+            let none: Vec<u8> = []
+            let took: Vec<Vec<u64>> = [[], [], [], [], []]
+            let wrong: u64 = 0
+            let looked: Vec<u64> = []
+            for r in 0..(rounds + 1) {
+                let from = (if r == 0 { 0 } else { r - 1 })*MOST*N
+                for t in 0..MOST { for s in 0..ds.HC { for i in 0..N { ln.x[(t*ds.HC + s)*N + i] = states[from + t*N + i] } } }
+                let real: Vec<u64> = []
+                for t in 0..MOST {
+                    if id == 0 { rest(pause) }
+                    let _ = sh.team.wait()
+                    let a = std.perf.now_ns()
+                    real.push(ds.layer.head(m, whole, mut ln, none, t))
+                    if r > 0 { took[4].push(std.perf.now_ns() - a) }
+                    let _ = sh.team.wait()
+                    // Short heads between the full ones, so that a slow spell of the machine meets both.
+                    if t == 0 {
+                        for c in 0..sizes.len() {
+                            let ts = [k for k in 0..sizes[c]]
+                            if id == 0 { rest(pause) }
+                            let _ = sh.team.wait()
+                            let b = std.perf.now_ns()
+                            let got = ds.layer.heads(m, sh, mut ln, none, ts)
+                            if r > 0 { took[c].push(std.perf.now_ns() - b) }
+                            let _ = sh.team.wait()
+                            if c + 1 == sizes.len() {
+                                for k in 0..MOST {
+                                    let rows: u64 = 0
+                                    for lane in 0..lanes { rows += sh.best[(lane*ds.layer.MAX_T + k)*6 + 4].load(.Relaxed).to_u64() }
+                                    if r > 0 { looked.push(rows) }
+                                }
+                                for g in got { real.push(g) }
+                            }
+                        }
+                    }
+                }
+                // real: full 0, short 0..8, full 1..8
+                if r > 0 { for t in 0..MOST { if real[1 + t] != real[if t == 0 { 0 } else { MOST + t }] { wrong += 1 } } }
+            }
+            (took, wrong, looked)
+        })
+        let (took, wrong, looked) = sums[0]
+        let full = low(took[4], 5)
+        std.sys.Stdio.write_out("full head: $full ms a token (median of ${took[4].len()}; fastest tenth ${low(took[4], 1)})\n")?
+        for c in 0..sizes.len() {
+            let v = low(took[c], 5)
+            std.sys.Stdio.write_out("short head, ${sizes[c]} tokens: $v ms, ${v/sizes[c].to_f64()} a token (median of ${took[c].len()}; fastest tenth ${low(took[c], 1)})\n")?
+        }
+        let sum: u64 = 0
+        let most: u64 = 0
+        for v in looked { sum += v; most = std.num.max(most, v) }
+        std.sys.Stdio.write_out("winner differs from the full head: $wrong of ${looked.len()}; exact rows ${sum/looked.len()} on average, $most at most\n")?
+        0
+    }
+}

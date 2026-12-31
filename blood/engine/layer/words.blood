@@ -1,0 +1,90 @@
+namespace ds.words;
+
+// Last words. A trap prints its message and ends the process with no chance to tell anyone, and so
+// does a kill for lack of memory. So a stage starts this program once more, as a small process that
+// only waits for the stage to end: its standard input is a pipe from the stage. If the stage has not
+// said good-bye by then, it connects to the next stage and sends FAIL with the last error in the
+// stage's log. It can read that log only if standard error is a file; otherwise it says so.
+
+priv const BYE: u64 = 1
+
+/// The stage's end of the pipe.
+pub linear struct Watch { child: Vec<std.sys.PipeChild> }
+
+pub fn Watch.open(r: ds.wire.Run, next: std.sys.SocketAddr) -> Watch needs { std.sys.Process, std.sys.Stdio } {
+    let argv: Vec<std.bytes.Bytes> = []
+    for word in ["/proc/self/exe", "last-words", next.text()] {
+        let arg = std.bytes.Bytes.new()
+        let raw: [u8] = word
+        arg.push_bytes(raw)
+        argv.push(move arg)
+    }
+    let how = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: false }
+    let child: Vec<std.sys.PipeChild> = []
+    let ok = try {
+        child.push(move std.sys.spawn_stdin_raw(std.sys.RawCommand.new(move argv), how)?)
+        let about = std.bytes.Bytes.new()
+        about.push_bytes(r.print)
+        for v in [r.session, r.layers, r.first, r.last] { about.push_u64_le(v) }
+        child[0].write_all(about.view_of())?
+        true
+    } catch { _ => false }
+    if !ok { std.sys.Stdio.eprintln("stage ${r.first}-${r.last}: warning: if this stage traps, the others will only see a lost connection") }
+    Watch { child: move child }
+}
+
+/// good: the run ended as it should, or everyone knows why it did not.
+pub fn Watch.close(move w: Watch, good: bool) needs { std.sys.Process } {
+    let Watch { child } = move w
+    for c in move child {
+        if good { try { c.write_all([1u8])? } catch { _ => () } }
+        let _ = try { (move c).close_exit()?; true } catch { _ => false }
+    }
+}
+
+/// The last line that tells of a trap, or of an error if there is none.
+priv fn last_line(log: str) -> str {
+    let trap = ""
+    let error = ""
+    for line in log.split("\n") {
+        if line.contains("blood trap:") { trap = line.clone() }
+        for part in line.split(": error: ") { if line.contains(": error: ") { error = part.clone() } }
+    }
+    if trap != "" { trap } else { error }
+}
+
+/// layer last-words NEXT: the second process.
+pub fn main(next: str) -> u8 needs { std.sys.Fs, std.sys.Net } {
+    let told: Vec<u8> = std.sys.Fs.read("/dev/stdin") ?? []
+    if told.len() != 64 { return 0 }                // good-bye, or not even a beginning
+    let v = [std.bytes.load_u64_le(told, 32 + 8*i) for i in 0..4]
+    let print = [0u8; 32]
+    for i in 0..32 { print[i] = told[i] }
+    let r = ds.wire.Run { print, session: v[0], layers: v[1], first: v[2], last: v[3], max_pos: 0, keep: 0 }
+    let log = "/proc/self/fd/2"
+    let text = "it ended without a word, and its log cannot be read from here"
+    let own = std.os.from_raw(2)
+    let file = try { std.sys.Fs.stat_fd(own)?.kind is .File } catch { _ => false }
+    let _ = std.os.into_raw(move own)
+    if file {
+        let raw: Vec<u8> = std.sys.Fs.read(log) ?? []
+        text = last_line(std.text.from_utf8_lossy(raw))
+        if text == "" { text = "it ended without a word, as if it was killed" }
+    }
+    let say = std.bytes.Bytes.new()
+    let whole: [u8] = "stage ${r.first}-${r.last}: $text"
+    say.push_bytes(whole[0..std.num.min(whole.len(), 1500)])
+    let to = std.sys.SocketAddr.parse(next) ?? std.sys.SocketAddr.localhost(0)
+    let limit = std.os.Timespec { sec: 1, nsec: 0 }
+    let fd: i32 = try { std.os.into_raw(move std.sys.Net.connect(to, .Some(limit))?) } catch { _ => -1 }
+    if fd < 0 { return 1 }
+    let l = ds.wire.Link.new()
+    l.start(fd, 0)
+    l.queue(ds.wire.head(r, ds.wire.FAIL, 0, 0, 0, 0, 0, 0, say.view_of()), 0)
+    l.queue(move say, 0)
+    let ok = l.flush()
+    // Until the next stage has read it and hangs up, or has gone: a reset could overtake the words.
+    while ok && l.fill(false, 1, 0) == ds.wire.MORE {}
+    l.shut(ds.wire.DOWN)
+    0
+}

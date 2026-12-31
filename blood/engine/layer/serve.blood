@@ -1,0 +1,395 @@
+namespace ds.serve;
+
+// What layer relay --serve 1 needs beside the relay itself (relay.blood): the lines it reads and writes, where a
+// chat's next run can take up its last one, and the choice of tokens by chance.
+//
+// One process holds all layers and waits for lines on standard input. Every answer is a line on standard output,
+// written at once; everything else goes to standard error.
+//   run id=ID chat=K tokens=A,B,.. steps=N [stop=A,B,..] [temp=F] [top_p=F] [seed=N] [save=P,..] [KEY=VALUE, as in a line of --runs]
+//   cancel id=ID
+//   quit                       or the end of the input: gives up what runs, then the process ends
+// and back:
+//   ready max_pos=N chats=N vocab=N        once, when everything is loaded
+//   start id=ID chat=K prompt=N reused=N   reused: tokens of the prompt that need not be run again; source=chat or
+//                                          source=store behind it if they are those of another chat, or from --store
+//   tok id=ID t=A,B,..                     as soon as tokens are certain; a token of stop= is among them
+//   done id=ID reason=stop|length|cancelled prompt=N reused=N tokens=N prompt_us=N gen_us=N ..
+//   err id=ID msg=TEXT                     the line was not good, or its chat is busy; nothing else changes. No id: id=-
+// save= names positions of the prompt, such as the end of the system prompt, that --store DIR is to keep (store.blood).
+// tokens is always the whole text of the chat so far. A chat has one run at a time.
+//
+// Taking up a text. The compressed rows of a chat are kept for all positions, but the keys of the window and the
+// inputs of rows that are not complete lie in rings (layer.blood), which reach back only keep positions behind the
+// highest one ever run. A chat template drops the thoughts of earlier answers, so a new prompt leaves the old text at the end
+// of the last prompt, long gone from the rings. So lane 0 copies the rings of a chat at the end of every
+// prompt and at some places before (cuts_of), and a new run begins from the copy that saves most (Past.begin).
+// A copy made at position p serves every position from p - keep to p, as a rollback would.
+
+pub const RUN: u64 = 0
+pub const CANCEL: u64 = 1
+pub const QUIT: u64 = 2
+pub const BAD: u64 = 3
+
+/// Longest line, bytes.
+priv const LONGEST: u64 = 67108864
+
+/// No copy.
+pub const NONE: u64 = 0xffffffffffffffff
+
+/// A line that was read.
+pub struct Ask {
+    kind: u64
+    id: str
+    chat: u64
+    toks: Vec<u64>
+    args: Vec<str>      // the other words as options, --KEY and VALUE
+    dice: Dice
+    why: str            // of BAD
+}
+
+priv fn Ask.new(kind: u64) -> Ask { Ask { kind, id: "-", chat: NONE, toks: [], args: [], dice: Dice.none(), why: "" } }
+
+priv fn bad(id: str, why: str) -> Ask {
+    let a = Ask.new(BAD)
+    a.id = id.clone()
+    a.why = why.clone()
+    a
+}
+
+/// Numbers between commas; None if anything else is there. Nothing at all is an empty list.
+priv fn numbers(d: [u8]) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    if d.len() == 0 { return .Some(out) }
+    let v: u64 = 0
+    let digits: u64 = 0
+    for b in d {
+        if b == 44 {
+            if digits == 0 { return .None }
+            out.push(v)
+            v = 0
+            digits = 0
+        } else {
+            if b < 48 || b > 57 || digits == 19 { return .None }
+            v = 10*v + (b - 48).to_u64()
+            digits += 1
+        }
+    }
+    if digits == 0 { return .None }
+    out.push(v)
+    .Some(out)
+}
+
+priv fn is(d: [u8], word: str) -> bool {
+    let w: [u8] = word
+    if d.len() != w.len() { return false }
+    for i in 0..w.len() { if d[i] != w[i] { return false } }
+    true
+}
+
+priv fn short(d: [u8]) -> str { std.text.from_utf8_lossy(d[0..std.num.min(d.len(), 60)]) }
+
+/// One line without its end. keys: those of relay.blood that a run may have.
+pub fn parse(d: [u8], keys: [str]) -> Ask {
+    let a = Ask.new(BAD)
+    let why = ""
+    let first = true
+    let steps = false
+    let at: u64 = 0
+    while at < d.len() {
+        if d[at] == 32 || d[at] == 9 || d[at] == 13 { at += 1; continue }
+        let end = at
+        while end < d.len() && d[end] != 32 && d[end] != 9 && d[end] != 13 { end += 1 }
+        let word: [u8] = d[at..end]
+        at = end
+        if first {
+            first = false
+            if is(word, "run") { a.kind = RUN } else if is(word, "cancel") { a.kind = CANCEL } else if is(word, "quit") { a.kind = QUIT }
+            else { why = "unknown command ${short(word)}" }
+            continue
+        }
+        let cut: u64 = 0
+        while cut < word.len() && word[cut] != 61 { cut += 1 }
+        if cut == word.len() { if why == "" { why = "no = in ${short(word)}" }; continue }
+        let key: [u8] = word[0..cut]
+        let value: [u8] = word[(cut + 1)..word.len()]
+        if is(key, "id") {
+            if value.len() == 0 || value.len() > 256 { if why == "" { why = "id is empty or longer than 256 bytes" } } else { a.id = std.text.from_utf8_lossy(value) }
+            continue
+        }
+        if why != "" { continue }           // the id may still come
+        if a.kind != RUN { why = "only id= belongs here, not ${short(word)}"; continue }
+        if is(key, "temp") || is(key, "top_p") {
+            let v = try { std.num.parse_f64(short(value))? } catch { _ => -1.0 }
+            if is(key, "temp") {
+                if v >= 0.0 && v <= 100.0 { a.dice.temp = v } else { why = "temp is a number from 0 to 100" }
+            } else {
+                if v > 0.0 && v <= 1.0 { a.dice.top_p = v } else { why = "top_p is a number above 0, up to 1" }
+            }
+            continue
+        }
+        if is(key, "spark-min") {
+            a.args.push("--spark-min")
+            a.args.push(short(value))
+            continue
+        }
+        if numbers(value) is .Some(v) {
+            if is(key, "tokens") { a.toks = v; continue }
+            if !is(key, "stop") && !is(key, "guess") && !is(key, "save") && v.len() != 1 { why = "one number expected in ${short(word)}"; continue }
+            if is(key, "chat") { a.chat = v[0]; continue }
+            if is(key, "seed") { a.dice.seed = v[0]; a.dice.seeded = true; continue }
+            if is(key, "steps") { steps = true }
+            let known = false
+            for k in keys { if is(key, k) && !is(key, "label") && !is(key, "prompt") && !is(key, "offset") { known = true } }
+            if !known { why = "unknown word ${short(word)}"; continue }
+            a.args.push("--${std.text.from_utf8_lossy(key)}")
+            a.args.push(std.text.from_utf8_lossy(value))
+        } else { why = "not a number in ${short(word)}" }
+    }
+    if first { why = "empty line" }
+    if why == "" && a.kind != QUIT && a.id == "-" { why = "no id=" }
+    if why == "" && a.kind == RUN {
+        if a.chat == NONE { why = "no chat=" } else if a.toks.len() == 0 { why = "no tokens=" } else if !steps { why = "no steps=" }
+    }
+    if why != "" { return bad(a.id, why) }
+    a
+}
+
+/// What the thread that reads standard input has.
+pub linear struct Feed { asks: std.sync.Sink<Ask>, waker: std.sys.Waker, keys: Vec<str> }
+
+pub fn Feed.new(move asks: std.sync.Sink<Ask>, move waker: std.sys.Waker, keys: [str]) -> Feed { Feed { asks: move asks, waker: move waker, keys: [k.clone() for k in keys] } }
+
+/// There is nothing to read.
+pub fn Feed.drop(move f: Feed) {
+    let Feed { asks, waker, .. } = move f
+    std.sync.Sink.release(move asks)
+    std.sys.Waker.release(move waker)
+}
+
+/// Reads lines until quit or the end, and wakes the network thread for each. Empty lines do not count.
+pub fn listen(move f: Feed) needs { std.sys.Stdio } {
+    let Feed { asks, waker, keys } = move f
+    let line = std.bytes.Bytes.with_capacity(65536)
+    let part = std.bytes.Bytes.with_capacity(std.sys.READ_SPARE)
+    let over = false            // the line is too long; what is left of it is skipped
+    let going = true
+    while going {
+        part.clear()
+        let n: u64 = std.sys.Stdio.read_in(mut part) ?? 0
+        if n == 0 { break }
+        let d = part.view_of()
+        let from: u64 = 0
+        for i in 0..d.len() {
+            if d[i] != 10 { continue }
+            if !over { line.push_bytes(d[from..i]) }
+            from = i + 1
+            let a = if over || line.len() > LONGEST { bad("-", "a line of more than $LONGEST bytes") } else { parse(line.view_of(), keys) }
+            over = false
+            line.clear()
+            if a.why == "empty line" { continue }
+            let last = a.kind == QUIT
+            let _ = asks.send(move a)
+            waker.wake()
+            if last { going = false; break }
+        }
+        if !over { line.push_bytes(d[from..d.len()]) }
+        if line.len() > LONGEST { over = true; line.clear() }
+    }
+    if going {
+        let _ = asks.send(move Ask.new(QUIT))
+        waker.wake()
+    }
+    std.sync.Sink.release(move asks)
+    std.sys.Waker.release(move waker)
+}
+
+/// One line on standard output.
+pub fn tell(text: str) needs { std.sys.Stdio } {
+    let whole: [u8] = "$text\n"
+    std.sys.Stdio.write_out(whole) ?? ()
+}
+
+pub fn refuse(id: str, why: str) needs { std.sys.Stdio } { tell("err id=$id msg=$why") }
+
+pub fn tokens(id: str, toks: [u64]) needs { std.sys.Stdio } {
+    if toks.len() == 0 { return }
+    let line = "tok id=$id t=${toks[0]}"
+    for t in toks[1..toks.len()] { line = "$line,$t" }
+    tell(line)
+}
+
+// ---- taking up a text ----
+
+/// A copy of a chat's rings.
+@derive(Copy)
+pub struct Copy {
+    id: u64
+    slot: u64       // where lane 0 keeps it, of all chats
+    high: u64       // one past the highest position whose keys are in it
+    pos: u64        // where it was made
+    good: u64       // up to here the chat's text is still the one it was made of
+    ready: bool     // it has been made
+}
+
+/// What is known of a chat's text and rings.
+pub struct Past {
+    toks: Vec<u64>          // of the last run, those that were run
+    high: u64               // one past the highest position whose keys are in the rings
+    copies: Vec<Copy>
+    same: u64               // tokens the run in the place shares with the last one; the rows of those before it are good
+}
+
+pub fn Past.new() -> Past { Past { toks: [], high: 0, copies: [], same: 0 } }
+
+/// Where a run of these tokens begins, and the copy it needs or NONE. At least the last token has to be run. Copies
+/// of what the new text overwrites are dropped.
+pub fn Past.begin(mut p: Past, toks: [u64], keep: u64) -> (u64, u64) {
+    let same: u64 = 0
+    let most = std.num.min(p.toks.len(), toks.len() - 1)
+    while same < most && p.toks[same] == toks[same] { same += 1 }
+    p.same = same
+    let left: Vec<Copy> = []
+    for c in p.copies {
+        let k = c
+        k.good = std.num.min(k.good, same)
+        if k.good > 0 && k.high - k.good <= keep { left.push(k) }
+    }
+    p.copies = left
+    p.toks = []
+    if same > 0 && p.high - std.num.min(p.high, same) <= keep { return (same, NONE) }
+    let from: u64 = 0
+    let slot = NONE
+    for c in p.copies { if c.ready && c.good > from { from = c.good; slot = c.slot; p.high = c.high } }
+    if from == 0 { p.high = 0 }
+    (from, slot)
+}
+
+/// Where to copy the rings while a prompt is run from position `from` on, in rising order: at its end, for the next turn of the
+/// chat, and ever farther before it, for a last message that is changed. most: copies a chat may have.
+pub fn cuts_of(from: u64, prompt: u64, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if most == 0 { return out }
+    let k = most
+    while k > 1 {
+        k -= 1
+        let back: u64 = if k > 5 { 0 } else { 256 << (3*(k - 1)) }       // 256, 2048, 16384, ..
+        if back > 0 && prompt > from + 64 + back { out.push(prompt - back) }
+    }
+    out.push(prompt)
+    out
+}
+
+/// Room for a copy made at pos, one of the places first..first+most. If all are taken, the copy goes whose loss makes
+/// the smallest hole, measured by how far it is from the end; never the last one before pos.
+pub fn Past.room(mut p: Past, id: u64, pos: u64, first: u64, most: u64) -> Copy {
+    let left: Vec<Copy> = []
+    for c in p.copies { if c.pos < pos { left.push(c) } }          // the others are of a text that is being replaced
+    if left.len() >= most {
+        let worst = left.len()
+        let least = 0.0
+        for i in 0..left.len() {
+            if i + 1 == left.len() && i > 0 { continue }
+            let before = if i == 0 { 0 } else { left[i - 1].pos }
+            let after = if i + 1 == left.len() { pos } else { left[i + 1].pos }
+            let hole = (after - before).to_f64()/(pos - left[i].pos).to_f64()
+            if worst == left.len() || hole < least { worst = i; least = hole }
+        }
+        left = [left[i] for i in 0..left.len() if i != worst]
+    }
+    let slot = first
+    loop {
+        let taken = false
+        for c in left { if c.slot == slot { taken = true } }
+        if !taken { break }
+        slot += 1
+    }
+    let c = Copy { id, slot, high: std.num.max(p.high, pos), pos, good: pos, ready: false }
+    left.push(c)
+    p.copies = left
+    c
+}
+
+/// Copy id has been made, or not.
+pub fn Past.made(mut p: Past, id: u64, ok: bool) {
+    let left: Vec<Copy> = []
+    for c in p.copies {
+        let k = c
+        if k.id == id { k.ready = ok; if !ok { continue } }
+        left.push(k)
+    }
+    p.copies = left
+}
+
+// ---- tokens by chance ----
+
+/// How a run chooses its tokens. temp 0: the first largest logit.
+///
+/// Every position has a number of its own, made from the seed. So what is chosen there depends on the tokens before it, and not on
+/// guesses: a guess holds only if it is the token that was chosen, and guesses do not change the distribution.
+@derive(Copy)
+pub struct Dice { temp: f64, top_p: f64, seed: u64, seeded: bool }
+
+pub fn Dice.none() -> Dice { Dice { temp: 0.0, top_p: 1.0, seed: 0, seeded: false } }
+
+/// From 0 up to 1, without 1.
+pub fn Dice.roll(d: Dice, pos: u64) -> f64 {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(d.seed)
+    b.push_u64_le(pos)
+    (std.hash.xxh64(b.view_of(), 0x5eed) >> 11).to_f64()/9007199254740992.0
+}
+
+/// Rows whose probability is below exp(-REACH) of the best one's are never chosen.
+priv const REACH: f64 = 32.0
+
+/// The token for position pos from its logits: softmax of logit/temp, then only the fewest likely ones that together have top_p.
+/// A NaN is never chosen; rows with an infinite logit share alike; row 0 if no logit is above -infinity.
+pub fn Dice.pick(d: Dice, logits: [std.sync.Atomic<u32>], pos: u64) -> u64 {
+    let best: u64 = 0
+    let top = std.f32.from_bits(0xff800000)
+    for r in 0..logits.len() {
+        let v = std.f32.from_bits(logits[r].load(.Relaxed))
+        if v > top { top = v; best = r }
+    }
+    if top == std.f32.from_bits(0xff800000) { return best }
+    let high = top.to_f64()
+    let least = (high - REACH*d.temp).to_f32()
+    let ids: Vec<u64> = []
+    let ps: Vec<f64> = []
+    let sum = 0.0
+    for r in 0..logits.len() {
+        let v = std.f32.from_bits(logits[r].load(.Relaxed))
+        if !(v >= least) { continue }
+        let p = if v == top { 1.0 } else { std.f64.exp((v.to_f64() - high)/d.temp) }
+        ids.push(r)
+        ps.push(p)
+        sum += p
+    }
+    if ids.len() == 0 { return best }
+    if d.top_p < 1.0 {
+        // Those below this have less than 1 - top_p together, so none of them is needed.
+        let small = (1.0 - d.top_p)*sum/ids.len().to_f64()
+        let order = [i for i in 0..ids.len() if ps[i] >= small]
+        order.sort_by_key(|i: u64| -> u64 { 0xffffffffffffffffu64 - ps[i].to_bits() })
+        let want = d.top_p*sum
+        let have = 0.0
+        let some: Vec<u64> = []
+        let likely: Vec<f64> = []
+        for i in order {
+            some.push(ids[i])
+            likely.push(ps[i])
+            have += ps[i]
+            if have >= want { break }
+        }
+        ids = some
+        ps = likely
+        sum = have
+    }
+    let x = d.roll(pos)*sum
+    let have = 0.0
+    for i in 0..ids.len() {
+        have += ps[i]
+        if have > x { return ids[i] }
+    }
+    ids[ids.len() - 1]
+}

@@ -1,0 +1,703 @@
+namespace ds;
+
+// DeepSeek-V4.1-Flash weights for a range of layers, read from GGUF with pkg/gguf (parts.blood).
+// Only the tensors of layers [first, last) are read, each by a ranged file read, so a relay
+// stage holds 3-4 layers and never touches the rest of the file. The token table and the
+// output head are read only by the stages that need them (first and last).
+//
+// Expert matrices, almost all of a layer, go from the file straight into the layout
+// experts.forward reads, one expert at a time (load.blood); the GGUF bytes of a whole layer are
+// never in memory next to it. Projections that fit 8 bits are packed 32 rows at a time. The Engram table stays in the file and is read row by row.
+
+pub const HC: u64 = 4
+pub const MIX: u64 = 24
+pub const TOP: u64 = 6
+
+// Tensor slots of one layer in Layer.t.
+pub const T_ATTN_NORM: u64 = 0
+pub const T_SINKS: u64 = 1
+pub const T_Q_A: u64 = 2
+pub const T_Q_A_NORM: u64 = 3
+pub const T_Q_B: u64 = 4
+pub const T_KV: u64 = 5
+pub const T_KV_NORM: u64 = 6
+pub const T_OUT_A: u64 = 7
+pub const T_OUT_B: u64 = 8
+pub const T_HC_ATTN_FN: u64 = 9
+pub const T_HC_ATTN_BASE: u64 = 10
+pub const T_HC_ATTN_SCALE: u64 = 11
+pub const T_HC_FFN_FN: u64 = 12
+pub const T_HC_FFN_BASE: u64 = 13
+pub const T_HC_FFN_SCALE: u64 = 14
+pub const T_COMP_KV: u64 = 15
+pub const T_COMP_NORM: u64 = 16
+pub const T_COMP_GATE: u64 = 17
+pub const T_IDX_K: u64 = 18
+pub const T_IDX_K_NORM: u64 = 19
+pub const T_IDX_Q_B: u64 = 20
+pub const T_IDX_PROJ: u64 = 21
+pub const T_ENGRAM_KV: u64 = 22
+pub const T_ENGRAM_GATE: u64 = 23
+pub const T_GATE_INP: u64 = 24
+pub const T_PROBS_B: u64 = 25
+pub const T_FFN_NORM: u64 = 26
+pub const T_EXP_GATE: u64 = 27
+pub const T_EXP_DOWN: u64 = 28
+pub const T_EXP_UP: u64 = 29
+pub const T_SH_GATE: u64 = 30
+pub const T_SH_DOWN: u64 = 31
+pub const T_SH_UP: u64 = 32
+pub const T_COUNT: u64 = 33
+
+pub const F32: u32 = 0
+pub const BF16: u32 = 30
+pub const MXFP4: u32 = 39
+
+@derive(Copy)
+pub struct Tensor { at: u64, len: u64, kind: u32, cols: u64, rows: u64 }
+
+pub struct Layer {
+    t: [Tensor; 33]
+    ratio: u64      // 0: window only, else tokens per compressed row
+    kv_src: i64     // layer whose compressed rows this layer reads, or -1
+    topk_src: i64   // layer whose row selection this layer uses, or -1
+    engram: i64     // index of the Engram module of this layer, or -1
+    orders: Vec<Tensor>     // engram_kv by n-gram length, each with its own columns, for the cache; then not in t
+}
+
+/// What every layer of the model reads, also of layers this process does not own: a relay
+/// boundary has to know what later layers want.
+@derive(Copy)
+pub struct Wiring { ratio: u64, kv_src: i64, topk_src: i64 }
+
+/// What Model.open reads besides the headers.
+@derive(Copy)
+pub struct Want {
+    weights: bool   // tensors of the layer range; without them only the headers
+    embd: bool      // the token table, if the range starts at layer 0
+    head_out: bool  // the final norm and the output matrix, if the range ends the model
+    raw: bool       // also the expert matrices as they are in the file, for the scalar cross-check
+}
+
+pub struct Hp {
+    layers: u64
+    n: u64          // residual width
+    vocab: u64
+    ff: u64         // expert hidden width
+    experts: u64
+    heads: u64
+    head: u64       // head width, also the width of a KV row
+    rank: u64       // q_lora_rank
+    groups: u64
+    out_rank: u64
+    window: u64
+    idx_heads: u64
+    idx_head: u64
+    idx_top: u64
+    cand_src: i64
+    cand_blocks: u64
+    cand_block: u64
+    sinkhorn: u64
+    hc_eps: f32
+    eps: f32
+    rot: u64        // rotated dimensions of a head
+    rope_base: f32
+    comp_base: f32
+    yarn_factor: f32
+    ctx_orig: u64
+    beta_fast: f32
+    beta_slow: f32
+    weights_scale: f32
+    gram: u64
+    hashes: u64
+    row_width: u64
+    pad: i64
+}
+
+pub struct Model {
+    hp: Hp
+    first: u64
+    last: u64
+    data: std.bytes.Bytes
+    layers: Vec<Layer>
+    wiring: Vec<Wiring>             // of all hp.layers layers
+    packs: Vec<ds.moe.Packed>       // [layer of the range] experts as experts.forward reads them
+    files: Vec<i32>                 // the open files by part, for Engram rows; open until the process ends
+    print: [u8; 32]                 // BLAKE3 of the metadata
+    need: str                       // the parts of the model this process reads
+    owned: u64                      // file bytes of the tensors this process holds
+    held: u64                       // bytes they take in memory; less where BF16 was packed to 8 bits
+    embd: Tensor
+    out_norm: Tensor
+    out: Tensor
+    quick: Vec<u8>                  // a 2-bit copy of out for the head (quick.blood); empty: none
+    head: u64                       // how the head finds the token, a mode of quick.blood
+    engram_table: Tensor            // at is a place in the files (parts.blood)
+    engram_all: Vec<u64>            // every layer of the model that reads it
+    engram_mult: Vec<u64>
+    engram_offsets: Vec<u64>
+    engram_primes: Vec<u64>
+    engram_map: Vec<i32>
+}
+
+pub struct BadModel { what: str }
+
+priv fn key(name: str) -> str { "deepseek41.$name" }
+
+priv fn u32_of(head: [u8], name: str) -> u64 fails { BadModel } {
+    if gguf.get_u32(head, key(name)) is .Some(v) { return v.to_u64() }
+    fail BadModel { what: "missing $name" }
+}
+
+priv fn f32_of(head: [u8], name: str) -> f32 fails { BadModel } {
+    if gguf.get_f32(head, key(name)) is .Some(v) { return v }
+    fail BadModel { what: "missing $name" }
+}
+
+priv fn array_of(head: [u8], name: str) -> gguf.ArrayInfo fails { BadModel } {
+    if gguf.find_kv(head, key(name)) is .Some(e) {
+        if e.as_array_info(head) is .Some(a) { return a }
+    }
+    fail BadModel { what: "missing array $name" }
+}
+
+priv fn u32s(head: [u8], name: str) -> Vec<u64> fails { BadModel } {
+    let a = array_of(head, name)?
+    [std.bytes.load_u32_le(head, a.data_offset + 4*i).to_u64() for i in 0..a.count]
+}
+
+priv fn u64s(head: [u8], name: str) -> Vec<u64> fails { BadModel } {
+    let a = array_of(head, name)?
+    [std.bytes.load_u64_le(head, a.data_offset + 8*i) for i in 0..a.count]
+}
+
+priv fn has(v: Vec<u64>, x: u64) -> bool {
+    for y in v { if y == x { return true } }
+    false
+}
+
+priv fn hparams(head: [u8]) -> Hp fails { BadModel } {
+    let cand: i64 = -1
+    if gguf.get_i32(head, key("attention.indexer.candidate_source_layer")) is .Some(v) { cand = v.to_i64() }
+    // The published files have no vocab_size, only the list of tokens.
+    let vocab: u64 = 0
+    if gguf.get_u32(head, key("vocab_size")) is .Some(v) { vocab = v.to_u64() }
+    else if gguf.find_kv(head, "tokenizer.ggml.tokens") is .Some(e) {
+        if e.as_array_info(head) is .Some(a) { vocab = a.count }
+    }
+    if vocab == 0 { fail BadModel { what: "missing vocab_size and tokenizer.ggml.tokens" } }
+    Hp {
+        layers: u32_of(head, "block_count")?,
+        n: u32_of(head, "embedding_length")?,
+        vocab,
+        ff: u32_of(head, "expert_feed_forward_length")?,
+        experts: u32_of(head, "expert_count")?,
+        heads: u32_of(head, "attention.head_count")?,
+        head: u32_of(head, "attention.key_length")?,
+        rank: u32_of(head, "attention.q_lora_rank")?,
+        groups: u32_of(head, "attention.output_group_count")?,
+        out_rank: u32_of(head, "attention.output_lora_rank")?,
+        window: u32_of(head, "attention.sliding_window")?,
+        idx_heads: u32_of(head, "attention.indexer.head_count")?,
+        idx_head: u32_of(head, "attention.indexer.key_length")?,
+        idx_top: u32_of(head, "attention.indexer.top_k")?,
+        cand_src: cand,
+        cand_blocks: if cand >= 0 { u32_of(head, "attention.indexer.candidate_top_k_blocks")? } else { 0 },
+        cand_block: if cand >= 0 { u32_of(head, "attention.indexer.candidate_block_size")? } else { 0 },
+        sinkhorn: u32_of(head, "hyper_connection.sinkhorn_iterations")?,
+        hc_eps: f32_of(head, "hyper_connection.epsilon")?,
+        eps: f32_of(head, "attention.layer_norm_rms_epsilon")?,
+        rot: u32_of(head, "rope.dimension_count")?,
+        rope_base: f32_of(head, "rope.freq_base")?,
+        comp_base: f32_of(head, "attention.compress_rope_freq_base")?,
+        yarn_factor: f32_of(head, "rope.scaling.factor")?,
+        ctx_orig: u32_of(head, "rope.scaling.original_context_length")?,
+        beta_fast: f32_of(head, "rope.scaling.yarn_beta_fast")?,
+        beta_slow: f32_of(head, "rope.scaling.yarn_beta_slow")?,
+        weights_scale: f32_of(head, "expert_weights_scale")?,
+        gram: u32_of(head, "ple.ngram_size")?,
+        hashes: u32_of(head, "ple.heads_per_ngram")?,
+        row_width: u32_of(head, "embedding_length_per_layer_input")?,
+        pad: u32_of(head, "engram.pad_token_id")?.to_i64(),
+    }
+}
+
+// The tensors of one layer by slot, up to T_EXP_GATE, and the six expert matrices after them.
+priv const PARTS: [str; 27] = ["attn_norm.weight", "attn_sinks.weight", "attn_q_a.weight", "attn_q_a_norm.weight",
+    "attn_q_b.weight", "attn_kv.weight", "attn_kv_a_norm.weight", "attn_output_a.weight", "attn_output_b.weight",
+    "hc_attn_fn.weight", "hc_attn_base.weight", "hc_attn_scale.weight", "hc_ffn_fn.weight", "hc_ffn_base.weight",
+    "hc_ffn_scale.weight", "attn_compressor_kv.weight", "attn_compressor_norm.weight", "attn_compressor_gate.weight",
+    "indexer.attn_k.weight", "indexer.k_norm.weight", "indexer.attn_q_b.weight", "indexer.proj.weight",
+    "engram_kv.weight", "engram_gate.weight", "ffn_gate_inp.weight", "exp_probs_b.bias", "ffn_norm.weight"]
+priv const EXPERT_PARTS: [str; 6] = ["ffn_gate_exps.weight", "ffn_down_exps.weight", "ffn_up_exps.weight",
+    "ffn_gate_shexp.weight", "ffn_down_shexp.weight", "ffn_up_shexp.weight"]
+
+pub fn read_layers(mut r: ds.parts.Parts, first: u64, upto: u64, want: Want) -> Model
+        needs { std.sys.Fs, std.tasks.Tasks } fails { BadModel } { read_with(mut r, first, upto, want, false)? }
+
+/// The same; with drafter, the output matrix too, wherever the range ends: the drafter (spark.blood) shares it.
+pub fn read_with(mut r: ds.parts.Parts, first: u64, upto: u64, want: Want, drafter: bool) -> Model
+        needs { std.sys.Fs, std.tasks.Tasks } fails { BadModel } {
+    read_dense(mut r,first,upto,want,drafter,0,ds.quick.mode()?,ds.load.choice()?)?
+}
+
+pub fn read_dense(mut r: ds.parts.Parts, first: u64, upto: u64, want: Want, drafter: bool, mode: u32, head_mode: u64, expert_mode: [u64; 4]) -> Model
+        needs { std.sys.Fs, std.tasks.Tasks } fails { BadModel } {
+    read_dense_fq(mut r, first, upto, want, drafter, mode, head_mode, expert_mode, ds.fq.FqPlan.off())?
+}
+
+pub fn read_dense_fq(mut r: ds.parts.Parts, first: u64, upto: u64, want: Want, drafter: bool, mode: u32, head_mode: u64, expert_mode0: [u64; 4], fq0: ds.fq.FqPlan) -> Model
+        needs { std.sys.Fs, std.tasks.Tasks } fails { BadModel } {
+    let head: [u8] = r.list[0].head.clone()
+    let hp = hparams(head)?
+    let fq = fq0
+    let expert_mode = expert_mode0
+    if fq.routed.scheme != ds.fq.FQ_NONE {
+        if expert_mode[1] == 0 || expert_mode[0] != experts.FILE4 {
+            fail BadModel { what: "routed --fq requires fast experts without routed3" }
+        }
+        expert_mode[0] = experts.BITS4
+    }
+    let book = ds.fq.vq_table(fq.routed)
+    let last = if upto == 0 { hp.layers } else { upto }
+    if last > hp.layers || first >= last { fail BadModel { what: "layer range" } }
+    if hp.idx_top == 0 || hp.window == 0 { fail BadModel { what: "no attention window or row choice" } }
+    if hp.rot > hp.head || hp.rot > hp.idx_head || hp.groups == 0 || hp.heads*hp.head % hp.groups != 0 { fail BadModel { what: "head sizes" } }
+    let ratios = u32s(head, "attention.compress_ratios")?
+    let kv_layers = u32s(head, "attention.kv_source_layers")?
+    let idx_layers = u32s(head, "attention.indexer.source_layers")?
+    let engram_layers = u32s(head, "ple.layers")?
+    if ratios.len() < hp.layers { fail BadModel { what: "compress_ratios" } }
+    if hp.cand_src >= 0 && (hp.cand_blocks == 0 || hp.cand_block == 0 || !has(idx_layers, hp.cand_src.to_u64())) {
+        fail BadModel { what: "choice of candidate blocks" }
+    }
+    if hp.gram < 2 || engram_layers.len()*hp.gram > u64s(head, "ple.layer_multipliers")?.len()
+        || engram_layers.len()*(hp.gram - 1)*hp.hashes > std.num.min(u64s(head, "ple.head_offsets")?.len(), u64s(head, "ple.head_vocab_sizes")?.len()) {
+        fail BadModel { what: "Engram hash heads" }
+    }
+    let wiring: Vec<Wiring> = []
+    let last_kv: i64 = -1
+    let last_idx: i64 = -1
+    for l in 0..hp.layers {
+        if has(kv_layers, l) { last_kv = l.to_i64() }
+        if has(idx_layers, l) { last_idx = l.to_i64() }
+        let on = ratios[l] != 0
+        if on && (last_kv < 0 || last_idx < 0 || ratios[last_kv.to_u64()] != ratios[l]) {
+            fail BadModel { what: "layer $l reads compressed rows no layer writes" }
+        }
+        // What the layers and the state between stages take for granted about row choices.
+        if on && ratios[last_idx.to_u64()] != ratios[l] { fail BadModel { what: "layer $l uses a choice of rows of another ratio" } }
+        if on && hp.cand_src >= 0 && last_idx > hp.cand_src && ratios[hp.cand_src.to_u64()] != ratios[l] {
+            fail BadModel { what: "layer $l scores within blocks of another ratio" }
+        }
+        wiring.push(Wiring { ratio: ratios[l], kv_src: if on { last_kv } else { -1 }, topk_src: if on { last_idx } else { -1 } })
+    }
+    let layers: Vec<Layer> = []
+    let experts: Vec<[Tensor; 6]> = []
+    let none = Tensor { at: 0, len: 0, kind: 0, cols: 0, rows: 0 }
+    let any_engram = false
+    let total: u64 = 0      // bytes for data
+    let owned: u64 = 0
+    if (mode & ENGRAM_SPLIT) != 0 && hp.gram > 4 { fail BadModel { what: "n-grams too long for the Engram cache" } }
+    for l in first..last {
+        let w = wiring[l]
+        let engram: i64 = -1
+        for e in 0..engram_layers.len() { if engram_layers[e] == l { engram = e.to_i64() } }
+        any_engram = any_engram || engram >= 0
+        let own_kv = w.ratio != 0 && w.kv_src == l.to_i64()
+        let own_idx = w.ratio != 0 && w.topk_src == l.to_i64()
+        let t = [none; 33]
+        for s in T_ATTN_NORM..T_EXP_GATE {
+            let needed = if s == T_COMP_GATE { own_kv && w.ratio > 1 }
+                else if s >= T_COMP_KV && s <= T_IDX_K_NORM { own_kv }
+                else if s == T_IDX_Q_B || s == T_IDX_PROJ { own_idx }
+                else if s == T_ENGRAM_KV || s == T_ENGRAM_GATE { engram >= 0 }
+                else { true }
+            if needed { t[s] = r.span(slot_name(l, s))? }
+            total += t[s].len
+        }
+        let x = [none; 6]
+        for s in 0..6 {
+            x[s] = r.span(slot_name(l, T_EXP_GATE + s))?
+            t[T_EXP_GATE + s] = x[s]
+            if want.raw { total += x[s].len } else { owned += x[s].len }
+        }
+        experts.push(x)
+        layers.push(Layer { t, ratio: w.ratio, kv_src: w.kv_src, topk_src: w.topk_src, engram, orders: [] })
+    }
+    let embd_t = if want.embd && first == 0 { r.span("token_embd.weight")? } else { none }
+    let norm_t = if want.head_out && last == hp.layers { r.span("output_norm.weight")? } else { none }
+    let out_t = if drafter || (want.head_out && last == hp.layers) { r.span("output.weight")? } else { none }
+    let table = if any_engram { r.span("per_layer_token_embd.weight")? } else { none }
+    total += embd_t.len + norm_t.len + out_t.len
+    owned += total
+    // Room for everything at once: growing step by step would hold two copies at the last step.
+    let data = std.bytes.Bytes.with_capacity(if want.weights { total } else { 0 })
+    let huge = if want.weights { ds.parts.huge_mode() } else { 0u64 }
+    let ranges: Vec<[u64; 2]> = []
+    let packs: Vec<ds.moe.Packed> = []
+    let engram_mult = u64s(head, "ple.layer_multipliers")?
+    let engram_offsets = u64s(head, "ple.head_offsets")?
+    let engram_primes = u64s(head, "ple.head_vocab_sizes")?
+    let files = r.files.clone()
+    if any_engram && table.len > 0 {
+        let part_idx = table.at >> ds.parts.SHIFT
+        table = open_engram8(r.list[part_idx].name, table, want.weights, layers, engram_offsets, engram_primes, hp, mut files)?
+        if want.weights && table.kind == BF16 {
+            check_engram_nonzero(files, table, layers, engram_offsets, engram_primes, hp)?
+        }
+    }
+    let format = mode & ~OPTIONS
+    let books = ds.fq.pair_books(if want.weights { format } else { 0u32 })
+    if want.weights {
+        data.advise_weights()
+        for i in 0..layers.len() {
+            for s in 0..(if want.raw { T_COUNT } else { T_EXP_GATE }) {
+                // The scalar cross-check mode wants the file's own bytes only for the experts.
+                let from = layers[i].t[s]
+                // Group and head boundaries must land between 16-row strips.
+                let eligible = (s == T_Q_B && hp.head%16 == 0) || (s == T_OUT_A && hp.out_rank%16 == 0) || s == T_OUT_B
+                let kind = if s == T_ENGRAM_KV { if (mode & ENGRAM_4) != 0 { ds.num.F4 } else { 0u32 } }
+                           else if !eligible || from.rows%16 != 0 { 0u32 }
+                           else if format == ds.num.MIX344 && s != T_Q_B { ds.num.PAIR4 }
+                           else if (mode & ~OPTIONS) == 48 { if s == T_OUT_B { ds.num.D4 } else { ds.num.D8 } }
+                           else { mode & ~OPTIONS }
+                if s == T_ENGRAM_KV && from.len > 0 && (mode & ENGRAM_SPLIT) != 0 {
+                    let cols = hp.hashes*hp.row_width
+                    if from.cols != (hp.gram - 1)*cols { fail BadModel { what: "shape of engram_kv" } }
+                    for o in 0..hp.gram - 1 { layers[i].orders.push(ds.load.columns_as(files, PARTS[s], from, o*cols, cols, kind, mut data)?) }
+                    layers[i].t[s] = none
+                    continue
+                }
+                layers[i].t[s] = if (mode&MIX_BF)!=0 && (s==T_HC_ATTN_FN || s==T_HC_FFN_FN) && from.kind==F32 && from.cols%64==0 {
+                    let source = std.bytes.Bytes.with_capacity(from.len)
+                    let _ = fetch(files,from,mut source)?
+                    let at = data.len()
+                    for j in 0..from.len/4 { data.push_u16_le(ds.num.bf(ds.num.wf(source.view_of(),4*j))) }
+                    Tensor { at, len: from.len/2, kind: BF16, cols: from.cols, rows: from.rows }
+                } else if s == T_GATE_INP && !want.raw && from.kind == 0 && ds.num.X86 && from.cols%64 == 0 {
+                    router(files, from, mut data)?
+                } else if s < T_EXP_GATE { ds.load.projection_fq(files, PARTS[s], from, kind, ds.fq.rule_for_slot(fq, s), hp.head, hp.rot, books, mut data)? } else { fetch(files, from, mut data)? }
+            }
+            packs.push(ds.load.experts_fq(files, hp, experts[i], expert_mode, fq, book)?)
+            ranges.push(std.bytes.weight_pages(packs[i].data, huge == 2))
+        }
+        embd_t = fetch(files, embd_t, mut data)?
+        norm_t = fetch(files, norm_t, mut data)?
+        out_t = fetch(files, out_t, mut data)?
+    }
+    // Only the stage that ends the model has a head; the drafter reads the matrix itself.
+
+    let quick: Vec<u8> = []
+    let short = head_mode != ds.quick.FULL && want.head_out && last == hp.layers
+    if short && want.weights { quick = ds.quick.build(data.view_of(), out_t) }
+    // Without weights: what they would take if nothing can be packed to 8 bits.
+    let held = if want.weights { data.len() } else { total + layers.len()*ds.load.experts_size(hp) }
+    if short { held += ds.quick.size(out_t) }
+    for i in 0..packs.len() { held += packs[i].data.len() }
+    if want.weights {
+        ranges.push(std.bytes.weight_pages(data.view_of(), huge == 2))
+        ranges.push(std.bytes.weight_pages(quick, huge == 2))
+        if huge != 0 { ds.parts.weight_report(ranges, held) }
+    }
+    let map_info = array_of(head, "engram.token_map")?
+    Model {
+        hp, first, last, data, layers, wiring, packs, files, print: r.print(), need: r.need(), owned, held,
+        embd: embd_t, out_norm: norm_t, out: out_t, quick, head: head_mode, engram_table: table,
+        engram_all: engram_layers,
+        engram_mult,
+        engram_offsets,
+        engram_primes,
+        engram_map: [std.bytes.load_i32_le(head, map_info.data_offset + 4*i) for i in 0..map_info.count],
+    }
+}
+
+// The dense mode word also carries the mixing choice in the relay greeting.
+pub const MIX_BF: u32 = 65536
+// And how engram_kv is kept: in 4 bits, and split by n-gram length.
+pub const ENGRAM_4: u32 = 0x20000
+pub const ENGRAM_SPLIT: u32 = 0x40000
+priv const OPTIONS: u32 = 0x70000
+
+// The GGUF router can be FP32 with every low half zero. Store the upper
+// halves only when the conversion is lossless for the entire matrix.
+// This is distinct from a native BF16 tensor, whose reduction order differs.
+pub const ROUTER_HIGH: u32 = 0xfe000010
+
+// Lossless MXFP8-32 packed Engram table sidecar (<shard>.engram8):
+// 64-byte header + blocks of (1 UE8M0 shift byte + 32 FP8 E4M3FN bytes).
+pub const ENGRAM8: u32 = 0xfe000011
+pub const ENGRAM8_HEADER: u64 = 64
+pub const ENGRAM8_BLOCK_ELEMS: u64 = 32
+pub const ENGRAM8_BLOCK_BYTES: u64 = 33
+
+pub fn engram_row_bytes(kind: u32, row_width: u64) -> u64 {
+    if kind == ENGRAM8 { (row_width / ENGRAM8_BLOCK_ELEMS) * ENGRAM8_BLOCK_BYTES }
+    else { 2 * row_width }
+}
+
+priv fn open_engram8(part_path: str, table: Tensor, check_rows: bool, layers: [Layer], offsets: [u64], primes: [u64], hp: Hp, mut files: Vec<i32>) -> Tensor needs { std.sys.Fs } fails { BadModel } {
+    let packed_path = "$part_path.engram8"
+    let file_size: u64 = 0
+    let fd: i32 = try {
+        let f = std.sys.Fs.open(packed_path, .Read)?
+        file_size = std.sys.Fs.size(f) ?? 0
+        std.os.into_raw(move f)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { -1 } else { -2 },
+    }
+    if fd == -1 { return table }
+    if fd == -2 { fail BadModel { what: "cannot open $packed_path" } }
+    if file_size < ENGRAM8_HEADER { fail BadModel { what: "$packed_path is smaller than its 64-byte header" } }
+    let hdr = std.bytes.Bytes.with_capacity(ENGRAM8_HEADER)
+    if !ds.parts.pread([fd], 0, ENGRAM8_HEADER, mut hdr) {
+        fail BadModel { what: "short header read of $packed_path" }
+    }
+    let h = hdr.view_of()
+    // Magic "ENGRAM8\0"
+    if h[0] != 0x45 || h[1] != 0x4e || h[2] != 0x47 || h[3] != 0x52
+        || h[4] != 0x41 || h[5] != 0x4d || h[6] != 0x38 || h[7] != 0x00 {
+        fail BadModel { what: "$packed_path has bad ENGRAM8 magic" }
+    }
+    let ver = std.bytes.load_u32_le(h, 8).to_u64()
+    let blk_elems = std.bytes.load_u32_le(h, 12).to_u64()
+    let blk_bytes = std.bytes.load_u32_le(h, 16).to_u64()
+    let row_elems = std.bytes.load_u32_le(h, 20).to_u64()
+    let num_rows = std.bytes.load_u64_le(h, 24)
+    let data_offset = std.bytes.load_u64_le(h, 32)
+    let orig_bf16_bytes = std.bytes.load_u64_le(h, 40)
+    if ver == 1 {
+        fail BadModel { what: "$packed_path uses retired ENGRAM8 v1 format; please pack again" }
+    }
+    if ver != 2 || blk_elems != ENGRAM8_BLOCK_ELEMS || blk_bytes != ENGRAM8_BLOCK_BYTES || data_offset != ENGRAM8_HEADER {
+        fail BadModel { what: "$packed_path has unsupported ENGRAM8 format version or geometry" }
+    }
+    let valid_start = std.bytes.load_u64_le(h, 48)
+    let valid_end = std.bytes.load_u64_le(h, 56)
+    if valid_start >= valid_end || valid_end > num_rows {
+        fail BadModel { what: "$packed_path has invalid v2 verified row range [$valid_start, $valid_end) for $num_rows rows" }
+    }
+    if row_elems == 0 || row_elems % ENGRAM8_BLOCK_ELEMS != 0 || row_elems != table.cols || row_elems != hp.row_width || num_rows != table.rows {
+        fail BadModel { what: "$packed_path shape disagrees with GGUF per_layer_token_embd.weight" }
+    }
+    if orig_bf16_bytes != table.len || table.kind != BF16 {
+        fail BadModel { what: "$packed_path original BF16 size or kind disagrees with GGUF metadata" }
+    }
+    let packed_len = num_rows * engram_row_bytes(ENGRAM8, row_elems)
+    if file_size != data_offset + packed_len {
+        fail BadModel { what: "$packed_path size $file_size does not match expected ${data_offset + packed_len}" }
+    }
+    let idx = files.len()
+    files.push(fd)
+    let packed_t = Tensor { at: (idx << ds.parts.SHIFT) + data_offset, len: packed_len, kind: ENGRAM8, cols: table.cols, rows: table.rows }
+    if check_rows {
+        let pk_row = engram_row_bytes(ENGRAM8, row_elems)
+        let bf_row = 2 * row_elems
+        let scratch = Vec.filled<u16>(row_elems, 0)
+        let row_buf = std.bytes.Bytes.with_capacity(pk_row)
+        for l in layers {
+            if l.engram < 0 { continue }
+            let (bf_from, bf_to) = engram_part(offsets, primes, hp, l.engram.to_u64())
+            let r0 = bf_from / bf_row
+            let r1 = bf_to / bf_row
+            if r1 <= r0 || r1 > num_rows {
+                fail BadModel { what: "$packed_path row range out of bounds" }
+            }
+            if r0 < valid_start || r1 > valid_end {
+                fail BadModel { what: "$packed_path verified row coverage [$valid_start, $valid_end) does not cover owned Engram rows [$r0, $r1)" }
+            }
+            let samples = std.num.min(r1 - r0, 16u64)
+            let any = false
+            for k in 0..samples {
+                let r = if samples <= 1 { r0 } else { r0 + ((r1 - r0 - 1) * k) / (samples - 1) }
+                row_buf.truncate(0)
+                if !ds.parts.pread(files, packed_t.at + r * pk_row, pk_row, mut row_buf) {
+                    fail BadModel { what: "short read of $packed_path at row $r" }
+                }
+                if !ds.load.decode_engram8_row(row_buf.view_of(), 0, row_elems, mut scratch, 0) {
+                    fail BadModel { what: "$packed_path has corrupt MXFP8-32 block at row $r" }
+                }
+                for b in row_buf.view_of() { if b != 0 { any = true; break } }
+            }
+            if !any {
+                fail BadModel { what: "$packed_path slice is all zeros (unpopulated sparse hole)" }
+            }
+        }
+    }
+    packed_t
+}
+
+priv fn check_engram_nonzero(files: [i32], table: Tensor, layers: [Layer], offsets: [u64], primes: [u64], hp: Hp) needs { std.sys.Fs } fails { BadModel } {
+    let pieces: u64 = 16
+    let piece: u64 = 512
+    for l in layers {
+        if l.engram < 0 { continue }
+        let (from, to) = engram_part(offsets, primes, hp, l.engram.to_u64())
+        if to > table.len || from >= to {
+            fail BadModel { what: "per_layer_token_embd.weight is smaller than its Engram hash heads" }
+        }
+        let span_len = to - from
+        let buf = std.bytes.Bytes.new()
+        let ok = true
+        if span_len <= pieces * piece {
+            ok = ds.parts.pread(files, table.at + from, span_len, mut buf)
+        } else {
+            for k in 0..pieces {
+                let off = table.at + from + (span_len - piece) / (pieces - 1) * k
+                ok = ok && ds.parts.pread(files, off, piece, mut buf)
+            }
+        }
+        if !ok { fail BadModel { what: "short read of per_layer_token_embd.weight" } }
+        let any = false
+        for b in buf.view_of() { if b != 0 { any = true; break } }
+        if !any {
+            fail BadModel { what: "per_layer_token_embd.weight slice is all zeros (sparse hole or missing .engram8 sidecar)" }
+        }
+    }
+}
+
+priv fn router(files: [i32], t: Tensor, mut data: std.bytes.Bytes) -> Tensor needs { std.sys.Fs } fails { BadModel } {
+    let source = std.bytes.Bytes.with_capacity(t.len)
+    let _ = fetch(files,t,mut source)?
+    let raw = source.view_of()
+    let at = data.len()
+    let kind = t.kind
+    if compact_router(raw,mut data) { kind = ROUTER_HIGH }
+    else { data.push_bytes(raw) }
+    Tensor { at, len: data.len()-at, kind, cols: t.cols, rows: t.rows }
+}
+
+pub fn compact_router(raw: [u8], mut data: std.bytes.Bytes) -> bool {
+    for i in 0..raw.len()/4 {
+        if std.bytes.load_u16_le(raw,4*i) != 0 { return false }
+    }
+    for i in 0..raw.len()/4 { data.push_u16_le(std.bytes.load_u16_le(raw,4*i+2)) }
+    true
+}
+
+// Appends the bytes of a tensor in the files to data and returns where they are there.
+pub fn fetch(files: [i32], t: Tensor, mut data: std.bytes.Bytes) -> Tensor needs { std.sys.Fs } fails { BadModel } {
+    if t.len == 0 { return t }
+    let at = data.len()
+    if !ds.parts.pread(files, t.at, t.len, mut data) { fail BadModel { what: "short read" } }
+    Tensor { at, len: t.len, kind: t.kind, cols: t.cols, rows: t.rows }
+}
+
+/// Name of slot s of layer l.
+pub fn slot_name(l: u64, s: u64) -> str {
+    "blk.$l.${if s < T_EXP_GATE { PARTS[s] } else { EXPERT_PARTS[s - T_EXP_GATE] }}"
+}
+
+/// The bytes of the Engram table that Engram layer e of the model reads: its hash heads have rows
+/// of their own, one head after the other.
+pub fn engram_part(offsets: [u64], primes: [u64], hp: Hp, e: u64) -> (u64, u64) {
+    let cols = (hp.gram - 1)*hp.hashes
+    let from = std.u64.MAX
+    let to: u64 = 0
+    for c in (e*cols)..((e + 1)*cols) {
+        from = std.num.min(from, offsets[c])
+        to = std.num.max(to, offsets[c] + primes[c])
+    }
+    (2*hp.row_width*from, 2*hp.row_width*to)
+}
+
+/// Every tensor name a model of so many layers can have, by layer and slot; then those outside
+/// layers. The Engram table has one entry for each layer that reads it, as no other stage needs that part.
+pub fn all_names(layers: u64, engrams: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in 0..layers { for s in 0..T_COUNT { out.push(slot_name(l, s)) } }
+    for n in ["token_embd.weight", "output_norm.weight", "output.weight"] { out.push(n.clone()) }
+    for i in 0..engrams { out.push("per_layer_token_embd.weight (part of Engram layer ${i + 1})") }
+    out
+}
+
+/// Marks of all tensors in the parts that are here (parts.blood), in the order of all_names.
+pub fn marks(path: str, m: Model) -> Vec<u64> needs { std.sys.Fs } fails { BadModel, std.sys.IoError } {
+    let what = [ds.parts.Sample { name: n.clone(), from: 0, to: 0 } for n in all_names(m.hp.layers, 0)]
+    for e in 0..m.engram_all.len() {
+        let (from, to) = engram_part(m.engram_offsets, m.engram_primes, m.hp, e)
+        what.push(ds.parts.Sample { name: "per_layer_token_embd.weight", from, to })
+    }
+    let out = ds.parts.Parts.open(path[model_start(path)..path.len()].clone())?.marks(what)?
+    if m.engram_table.kind == ENGRAM8 {
+        let bf_row = 2 * m.hp.row_width
+        let pk_row = engram_row_bytes(ENGRAM8, m.hp.row_width)
+        let base_idx = out.len() - m.engram_all.len()
+        for e in 0..m.engram_all.len() {
+            let (bf_from, bf_to) = engram_part(m.engram_offsets, m.engram_primes, m.hp, e)
+            let pk_from = (bf_from / bf_row) * pk_row
+            let pk_len = ((bf_to - bf_from) / bf_row) * pk_row
+            let pieces: u64 = 16
+            let piece: u64 = 512
+            let buf = std.bytes.Bytes.new()
+            let ok = true
+            if pk_len <= pieces * piece {
+                ok = ds.parts.pread(m.files, m.engram_table.at + pk_from, pk_len, mut buf)
+            } else {
+                for k in 0..pieces {
+                    let off = m.engram_table.at + pk_from + (pk_len - piece) / (pieces - 1) * k
+                    ok = ok && ds.parts.pread(m.files, off, piece, mut buf)
+                }
+            }
+            if !ok { fail BadModel { what: "short read of packed per_layer_token_embd.weight" } }
+            let any = false
+            for b in buf.view_of() { if b != 0 { any = true; break } }
+            if any {
+                buf.push_u64_le(pk_len)
+                buf.push_u64_le(m.engram_table.cols)
+                buf.push_u64_le(m.engram_table.rows)
+                buf.push_u32_le(ENGRAM8)
+                buf.push_u64_le(bf_from)
+                out[base_idx + e] = std.num.max(std.hash.xxh64(buf.view_of(), 0), 1u64)
+            } else {
+                out[base_idx + e] = 0
+            }
+        }
+    }
+    out
+}
+
+/// Opens the model at path, a file or any part of a split one, for layers [first, last) (last 0:
+/// to the end) and reads what want names.
+pub fn Model.open(path: str, first: u64, last: u64, want: Want) -> Model
+        needs { std.sys.Fs, std.tasks.Tasks } fails { BadModel, std.sys.IoError } {
+    Model.open_with(path,first,last,want,false)?
+}
+
+/// The same for a stage that also runs the drafter (read_with).
+pub fn Model.open_with(path: str, first: u64, last: u64, want: Want, drafter: bool) -> Model
+        needs { std.sys.Fs, std.tasks.Tasks } fails { BadModel, std.sys.IoError } {
+    Model.configured(path,first,last,want,drafter,ds.quick.mode()?,"",0)?
+}
+
+pub fn Model.configured(path: str, first: u64, last: u64, want: Want, drafter: bool, head_mode: u64, expert_name: str, dense: u32) -> Model
+        needs { std.sys.Fs, std.tasks.Tasks } fails { BadModel, std.sys.IoError } {
+    Model.configured_fq(path, first, last, want, drafter, head_mode, expert_name, dense, ds.fq.FqPlan.off())?
+}
+
+pub fn Model.configured_fq(path: str, first: u64, last: u64, want: Want, drafter: bool, head_mode: u64, expert_name: str, dense: u32, fq: ds.fq.FqPlan) -> Model
+        needs { std.sys.Fs, std.tasks.Tasks } fails { BadModel, std.sys.IoError } {
+    // denseM keeps queries and grouped projections at 8 bits, with 4-bit out_b. denseF has the strips of the fast experts.
+    let mode = dense_mode(path,dense)
+    let parts = ds.parts.Parts.open(path[model_start(path)..path.len()].clone())?
+    let experts = if expert_name == "" { ds.load.choice()? } else { ds.load.pick(expert_name)? }
+    read_dense_fq(mut parts, first, last, want, drafter, mode, head_mode, experts, fq)?
+}
+
+// The model argument carries the load option through both local and relay opens.
+priv fn model_start(path: str) -> u64 {
+    if path.starts_with("dense4:") || path.starts_with("dense8:") || path.starts_with("denseM:") || path.starts_with("denseF:") { 7 }
+    else { 0 }
+}
+
+pub fn dense_choice(name: str) -> u32 {
+    if name == "exact" { 0u32 } else if name == "8" { ds.num.D8 }
+    else if name == "4" { ds.num.D4 } else if name == "fast4" { ds.num.F4 }
+    else if name == "mixed" { 48u32 } else if name == "pair4" { ds.num.PAIR4 }
+    else if name == "mix344" { ds.num.MIX344 } else { 0xffffffffu32 }
+}
+
+pub fn dense_mode(path: str, selected: u32) -> u32 {
+    if selected != 0 { selected } else if path.starts_with("dense4:") { ds.num.D4 }
+    else if path.starts_with("dense8:") { ds.num.D8 } else if path.starts_with("denseM:") { 48u32 } else if path.starts_with("denseF:") { ds.num.F4 } else { 0u32 }
+}

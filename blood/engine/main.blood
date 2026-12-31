@@ -1,0 +1,117 @@
+namespace attention;
+
+priv const WIDE: bool = true
+
+@derive(Copy)
+priv struct Shape { n: u64, rows: u64, groups: u64 }
+
+priv fn shapes(edge: bool) -> Vec<Shape> {
+    if edge {
+        return [Shape { n:128, rows:101, groups:1 }, Shape { n:320, rows:67, groups:1 },
+                Shape { n:64, rows:33, groups:1 }, Shape { n:128, rows:7, groups:1 }]
+    }
+    [Shape { n:5120, rows:512, groups:1 }, Shape { n:5120, rows:1280, groups:1 },
+     Shape { n:1280, rows:32768, groups:1 }, Shape { n:4096, rows:8192, groups:8 },
+     Shape { n:8192, rows:5120, groups:1 }]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn layer(d: [u8], matrices: [Shape], id: u64, threads: u64, mut out: [f32]) {
+    let at: u64 = 0
+    let pos: u64 = 0
+    let x = [0.0f32; 8192]
+    let shifted = [0u8; 16384]
+    for s in matrices {
+        let sc = at + 2*s.n*s.groups
+        let w = sc + (s.rows+31)/32*(s.n/32)
+        let first = s.rows*id/threads
+        let group = s.rows/s.groups
+        let end = s.rows*(id+1)/threads
+        let r = first
+        while r < end {
+            let stop = std.num.min(end,std.num.min((r/32+1)*32,(r/group+1)*group))
+            let input = at + 2*(r/group)*s.n
+            let scales = sc + r/32*(s.n/32)
+            if WIDE && stop-r >= 8 && prepare(d,input,scales,s.n,mut shifted) {
+                while stop-r >= 8 {
+                    tile8(d,w+r*s.n,s.n,shifted,mut out,pos+r)
+                    r += 8
+                }
+            }
+            if r < stop {
+                pack(d,input,s.n,mut x)
+                while r < stop {
+                    out[pos+r] = dot(d,w+r*s.n,scales,x,s.n)
+                    r += 1
+                }
+            }
+        }
+        pos += s.rows
+        at = w + s.rows*s.n
+    }
+    assert at == d.len()
+}
+
+priv struct Run { out: Vec<f32>, elapsed: u64, count: u64 }
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if WIDE && !(std.cpu.has_avx512_vbmi() && std.cpu.has_avx512_bf16()) {
+            std.sys.Stdio.eprintln("Requires AVX-512 F BW DQ CD VL plus VBMI, BF16 and OS ZMM support")
+            return 1
+        }
+        let args = std.os.args()
+        if args.len() != 4 {
+            std.sys.Stdio.eprintln("usage: engine edge|layer input output milliseconds (BLOOD_THREADS=1 or 8)")
+            return 2
+        }
+        let budget = (std.num.parse_u64(args[3]) ?? 0) * 1_000_000
+        let d = std.sys.Fs.read(args[1])?
+        let matrices = shapes(args[0] == "edge")
+        let threads = std.tasks.Tasks.width()
+        assert threads == 1 || threads == 8
+        let ids = [i for i in 0..threads]
+        let barrier = std.sync.Barrier.new(threads)
+        let stop = std.sync.Atomic.new<bool>(false)
+        let results = std.tasks.par_map(ids.view_of(), |id: u64| -> Run {
+            let out = Vec.filled<f32>(47872,0.0)
+            layer(d,matrices,id,threads,mut out.view_of_mut())
+            provide { std.sys.Clock.Live } {
+                let _ = barrier.wait()
+                let start = std.sys.Clock.now()
+                let count: u64 = 0
+                let elapsed: u64 = 0
+                while budget > 0 {
+                    layer(d,matrices,id,threads,mut out.view_of_mut())
+                    let _ = barrier.wait()
+                    count += 1
+                    if id == 0 {
+                        elapsed = std.sys.Clock.now() - start
+                        if elapsed >= budget { stop.store(true,.Release) }
+                    }
+                    let _ = barrier.wait()
+                    if stop.load(.Acquire) { break }
+                }
+                Run { out: move out, elapsed, count }
+            }
+        })
+        if budget > 0 {
+            let n = results[0].count
+            let ms = results[0].elapsed.to_f64() / (1_000_000.0 * n.to_f64())
+            let path = if WIDE { "VBMI/BF16" } else { "AVX2/FMA" }
+            std.sys.Stdio.write_out("Blood $path threads=$threads layers=$n ms/layer=$ms\n")?
+        }
+        let bytes: Vec<u8> = []
+        let pos: u64 = 0
+        for s in matrices {
+            for id in 0..threads {
+                for r in (s.rows*id/threads)..(s.rows*(id+1)/threads) {
+                    bytes.push_u32_le(results[id].out[pos+r].to_bits())
+                }
+            }
+            pos += s.rows
+        }
+        std.sys.Fs.write(args[2],bytes)?
+        0
+    }
+}

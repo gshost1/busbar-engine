@@ -1,0 +1,13 @@
+namespace ds.pin;
+
+@repr(C)
+pub struct Mask { bits: [u64; 16] }
+pub shareable extern service Placement {
+    fn bind(pid: i32, size: u64, mut mask: Mask) -> i32 = "sched_setaffinity";
+    fn cpu() -> i32 = "sched_getcpu";
+}
+pub fn pin(cpu: u64) -> bool needs { Placement } {
+    let mask = Mask { bits: [0u64;16] }
+    mask.bits[cpu/64] = 1u64 << (cpu%64).to_u8()
+    Placement.bind(0,128,mut mask) == 0 && Placement.cpu() == cpu.to_i32()
+}

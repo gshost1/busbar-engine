@@ -1,0 +1,267 @@
+namespace experts;
+
+// Both kinds of expert are stored in strips of 16 rows. A vector holds one dword per row: eight
+// weights of 4 bits or four of 8 bits. A block is 32 columns.
+//
+// An activation is an integer below 2^18 with four significant bits: 2048*hi + 8*mid + lo, hi
+// and mid signed bytes, lo -4..3. lo is zero unless the value is below a 3800th of the largest one
+// a block can hold, so most blocks need two dot products per weight vector. The few others
+// take a separate path.
+//
+// A prepared block is PANEL ints: 8 dwords of mid, 8 of hi, 8 of lo (each dword four columns),
+// then the sum S of (256*hi + mid), the sum of lo, and whether any lo is nonzero.
+priv const PANEL: u64 = 27
+
+// Weights are read with load_ahead, which also asks for the line 8 KB further on. The kernels keep
+// about 1 KB in flight and the hardware prefetcher stops at every page, so without it a routed
+// expert takes a sixth longer than its bytes need.
+
+@overflow(wrap)
+priv fn digits(q: [i32], n: u64, mut d: [i32]) {
+    for k in 0..(n/32) {
+        let block = q[k*32..k*32+32]
+        let at = k*PANEL
+        let sum = 0i32
+        let rest = 0i32
+        let any = 0i32
+        for v in 0..8 {
+            let mid = 0i32
+            let hi = 0i32
+            let low = 0i32
+            for j in 0..4 {
+                let x = block[4*v+j]
+                let l = ((x+4)&7)-4
+                let y = (x-l)>>3
+                let m = ((y+128)&255)-128
+                let shift = j.to_i32()*8
+                sum += y
+                rest += l
+                any = any | l
+                mid = mid | ((m&255)<<shift)
+                hi = hi | ((((y-m)>>8)&255)<<shift)
+                low = low | ((l&255)<<shift)
+            }
+            d[at+v] = mid
+            d[at+8+v] = hi
+            d[at+16+v] = low
+        }
+        d[at+24] = sum
+        d[at+25] = rest
+        d[at+26] = any
+    }
+}
+
+/// The integers digits took apart.
+@overflow(wrap)
+priv fn whole(d: [i32], n: u64, mut q: [i32]) {
+    for k in 0..(n/32) {
+        let p = d[k*PANEL..(k+1)*PANEL]
+        for v in 0..8 {
+            for j in 0..4 {
+                let shift = 24-8*j.to_i32()
+                q[k*32+4*v+j] = (((p[8+v]<<shift)>>24)<<11) + (((p[v]<<shift)>>24)<<3) + ((p[16+v]<<shift)>>24)
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn broadcast(v: i32) -> simd<i8,64> {
+    let b = [0u8;64]
+    std.simd.i32x16.splat(v).store(mut b,0)
+    std.simd.i8x64.load(b,0)
+}
+
+@inline(always)
+priv fn ints(v: i32) -> simd<i32,16> { std.simd.i32x16.splat(v) }
+
+@inline(always)
+priv fn floats(x: simd<i32,16>) -> simd<f32,16> {
+    let v = x.to_array()
+    std.simd.f32x16.from_array([
+        v[0].to_f32(),v[1].to_f32(),v[2].to_f32(),v[3].to_f32(),
+        v[4].to_f32(),v[5].to_f32(),v[6].to_f32(),v[7].to_f32(),
+        v[8].to_f32(),v[9].to_f32(),v[10].to_f32(),v[11].to_f32(),
+        v[12].to_f32(),v[13].to_f32(),v[14].to_f32(),v[15].to_f32()])
+}
+
+// Twice the weight plus 12, by nibble. It repeats every 16 entries, so the upper index bits, left
+// over from the neighbouring nibble, do not matter and need no mask.
+@inline(always)
+priv fn nibbles() -> simd<u8,64> {
+    std.simd.u8x64.from_array([
+        12,13,14,15,16,18,20,24,12,11,10,9,8,6,4,0,
+        12,13,14,15,16,18,20,24,12,11,10,9,8,6,4,0,
+        12,13,14,15,16,18,20,24,12,11,10,9,8,6,4,0,
+        12,13,14,15,16,18,20,24,12,11,10,9,8,6,4,0])
+}
+
+@inline(always)
+priv fn upper(w: [u8], at: u64) -> simd<u8,64> {
+    let bytes = [0u8;64]
+    (std.simd.i32x16.load(w,at) >> std.simd.i32x16.splat(4)).store(mut bytes,0)
+    std.simd.u8x64.load(bytes,0)
+}
+
+/// 16 rows of a 4-bit matrix times one prepared vector. w: a strip, 256 bytes a block and then
+/// 16 scales a block.
+@target_feature(x86: "avx512_vbmi")
+@overflow(wrap)
+priv fn routed(w: [u8], n: u64, d: [i32], sc: [f32], mut dst: [f32]) {
+    let blocks = n/32
+    assert n%32==0 && w.len()==272*blocks && d.len()==PANEL*blocks && blocks==sc.len()
+    let codes = w[0..256*blocks]
+    let scales = w[256*blocks..272*blocks]
+    let table = nibbles()
+    let acc = std.simd.f32x16.splat(0.0)
+    for k in 0..blocks {
+        let p = d[k*PANEL..(k+1)*PANEL]
+        let c = codes[k*256..k*256+256]
+        let a = ints(-12*p[24])
+        let b = ints(0)
+        for v in 0..4 {
+            let left = std.simd.u8x64.perm2(table,std.simd.u8x64.load_ahead(codes,k*256+64*v),table)
+            let right = std.simd.u8x64.perm2(table,upper(c,64*v),table)
+            a = std.simd.u8x64.usdot(a,left,broadcast(p[v]))
+            b = std.simd.u8x64.usdot(b,left,broadcast(p[8+v]))
+            a = std.simd.u8x64.usdot(a,right,broadcast(p[4+v]))
+            b = std.simd.u8x64.usdot(b,right,broadcast(p[12+v]))
+        }
+        let total = a+(b<<ints(8))
+        let unit = sc[k]/128.0
+        if p[26]!=0 {
+            let e = ints(-12*p[25])
+            for v in 0..4 {
+                e = std.simd.u8x64.usdot(e,std.simd.u8x64.perm2(table,std.simd.u8x64.load(c,64*v),table),broadcast(p[16+v]))
+                e = std.simd.u8x64.usdot(e,std.simd.u8x64.perm2(table,upper(c,64*v),table),broadcast(p[20+v]))
+            }
+            total = (total<<ints(3))+e
+            unit = sc[k]/1024.0
+        }
+        let s = scales[k*16..k*16+16]
+        let exponents = std.simd.i32x16.from_array([
+            s[0].to_i32(),s[1].to_i32(),s[2].to_i32(),s[3].to_i32(),
+            s[4].to_i32(),s[5].to_i32(),s[6].to_i32(),s[7].to_i32(),
+            s[8].to_i32(),s[9].to_i32(),s[10].to_i32(),s[11].to_i32(),
+            s[12].to_i32(),s[13].to_i32(),s[14].to_i32(),s[15].to_i32()])
+        let bytes = [0u8;64]
+        let finite = std.simd.i32x16.max(exponents << ints(23),ints(0x400000))
+        std.simd.i32x16.select(exponents==ints(255),ints(0x7fc00000),finite).store(mut bytes,0)
+        acc = std.simd.f32x16.fma(floats(total)*std.simd.f32x16.splat(unit),std.simd.f32x16.load(bytes,0),acc)
+    }
+    let result = std.simd.f32x16.to_array(acc)
+    for i in 0..16 { dst[i] = result[i] }
+}
+
+// An FP8 weight is 1920*h + 8*m + r. h and m are signed bytes, symmetric around zero, so one
+// table by magnitude and a negation give both. r is nonzero for a few weights in ten thousand,
+// which note_rare lists. The tables hold h+128 and m+128: 256 - t is the byte of the negative.
+@inline(always)
+priv fn high0() -> simd<u8,64> {
+    std.simd.u8x64.from_array([
+        128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,
+        128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,
+        128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,
+        128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,129])
+}
+
+@inline(always)
+priv fn high1() -> simd<u8,64> {
+    std.simd.u8x64.from_array([
+        129,129,129,129,129,129,129,129,129,129,129,129,130,130,130,130,
+        130,130,131,131,131,131,132,132,132,133,133,134,134,135,135,136,
+        137,138,139,140,141,142,143,144,145,147,149,151,154,156,158,160,
+        162,166,171,175,179,183,188,192,196,205,213,222,230,239,247,128])
+}
+
+@inline(always)
+priv fn mid0() -> simd<u8,64> {
+    std.simd.u8x64.from_array([
+        128,128,128,128,129,129,129,129,129,129,129,129,130,130,130,130,
+        130,130,131,131,131,131,132,132,132,133,133,134,134,135,135,136,
+        136,137,138,139,140,141,142,143,144,146,148,150,152,154,156,158,
+        160,164,168,172,176,180,184,188,192,200,208,216,224,232,240,8])
+}
+
+@inline(always)
+priv fn mid1() -> simd<u8,64> {
+    std.simd.u8x64.from_array([
+        16,32,48,64,80,96,112,128,144,176,208,240,32,64,96,128,
+        160,224,48,112,176,240,64,128,192,80,208,96,224,112,240,128,
+        16,32,48,64,80,96,112,128,144,176,208,240,32,64,96,128,
+        160,224,48,112,176,240,64,128,192,80,208,96,224,112,240,128])
+}
+
+@inline(always)
+priv fn doubles(v: [i32;16], at: u64) -> simd<f64,8> {
+    let x = [v[at].to_f64(),v[at+1].to_f64(),v[at+2].to_f64(),v[at+3].to_f64(),
+             v[at+4].to_f64(),v[at+5].to_f64(),v[at+6].to_f64(),v[at+7].to_f64()]
+    std.simd.f64x8.load_slice(x,0)
+}
+
+/// 16 rows of the shared expert times one prepared vector. w: a strip, 512 bytes a block.
+/// scales: one a block. extra: per block and row, what the weights' r add, in full units.
+/// The sum of a block is exact in the doubles and is rounded once, to FP32.
+@target_feature(x86: "avx512_vbmi")
+@overflow(wrap)
+priv fn shared_rows(w: [u8], scales: [u8], n: u64, d: [i32], extra: [f64], sc: [f32], mut dst: [f32]) {
+    let blocks = n/32
+    assert n%32==0 && w.len()==512*blocks && d.len()==PANEL*blocks && blocks==sc.len()
+    assert scales.len()==blocks && extra.len()==16*blocks
+    let zero = std.simd.u8x64.splat(0)
+    let acc = std.simd.f32x16.splat(0.0)
+    for k in 0..blocks {
+        let p = d[k*PANEL..(k+1)*PANEL]
+        let base = k*512
+        let hm = ints(-128*p[24])
+        let mm = hm
+        let hh = ints(0)
+        let mh = hh
+        let hl = hh
+        let ml = hh
+        let low = p[26]!=0
+        for v in 0..8 {
+            let raw = std.simd.u8x64.load_ahead(w,base+64*v)
+            let negative = raw>=std.simd.u8x64.splat(128)
+            let h = std.simd.u8x64.perm2(high0(),raw,high1())
+            h = std.simd.u8x64.select(negative,zero-h,h)
+            let m = std.simd.u8x64.perm2(mid0(),raw,mid1())
+            m = std.simd.u8x64.select(negative,zero-m,m)
+            hm = std.simd.u8x64.usdot(hm,h,broadcast(p[v]))
+            hh = std.simd.u8x64.usdot(hh,h,broadcast(p[8+v]))
+            mm = std.simd.u8x64.usdot(mm,m,broadcast(p[v]))
+            mh = std.simd.u8x64.usdot(mh,m,broadcast(p[8+v]))
+            if low {
+                hl = std.simd.u8x64.usdot(hl,h,broadcast(p[16+v]))
+                ml = std.simd.u8x64.usdot(ml,m,broadcast(p[16+v]))
+            }
+        }
+        let hs = hm+(hh<<ints(8))
+        let ms = mm+(mh<<ints(8))
+        let unit = 64.0f64
+        if low {
+            let bias = ints(-128*p[25])
+            hs = (hs<<ints(3))+hl+bias
+            ms = (ms<<ints(3))+ml+bias
+            unit = 8.0
+        }
+        let ha = hs.to_array()
+        let ma = ms.to_array()
+        let hf = std.simd.f64x8.splat(240.0*unit)
+        let mf = std.simd.f64x8.splat(unit)
+        let e = extra[k*16..k*16+16]
+        let x = std.simd.f64x8.to_array(std.simd.f64x8.fma(doubles(ha,0),hf,
+            std.simd.f64x8.fma(doubles(ma,0),mf,std.simd.f64x8.load_slice(e,0))))
+        let y = std.simd.f64x8.to_array(std.simd.f64x8.fma(doubles(ha,8),hf,
+            std.simd.f64x8.fma(doubles(ma,8),mf,std.simd.f64x8.load_slice(e,8))))
+        let total = std.simd.f32x16.from_array([
+            x[0].to_f32(),x[1].to_f32(),x[2].to_f32(),x[3].to_f32(),
+            x[4].to_f32(),x[5].to_f32(),x[6].to_f32(),x[7].to_f32(),
+            y[0].to_f32(),y[1].to_f32(),y[2].to_f32(),y[3].to_f32(),
+            y[4].to_f32(),y[5].to_f32(),y[6].to_f32(),y[7].to_f32()])
+        acc = std.simd.f32x16.fma(total*std.simd.f32x16.splat(sc[k]/262144.0),
+                                  std.simd.f32x16.splat(scale(scales[k])),acc)
+    }
+    let result = std.simd.f32x16.to_array(acc)
+    for i in 0..16 { dst[i] = result[i] }
+}

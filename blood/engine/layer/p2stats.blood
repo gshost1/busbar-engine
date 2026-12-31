@@ -1,0 +1,81 @@
+namespace ds.p2;
+
+// P2ST v1. Lane zero owns token records and complete x/h vectors. Each
+// worker owns its gate reductions until the relay has joined all workers.
+pub struct Capture {
+    tokens: Vec<u8>
+    x: Vec<experts.Activation>
+    h: Vec<experts.Activation>
+    gates: Vec<experts.Activation>
+    overflow: bool
+}
+
+pub fn Capture.off() -> Capture { Capture { tokens: [], x: [], h: [], gates: [], overflow: false } }
+
+priv fn fixed(hp: ds.Hp) -> u64 { 48+hp.layers*(3*(8+64*4)+6*(2*hp.n+hp.ff))+36 }
+
+pub fn Capture.begin(mut c: Capture, hp: ds.Hp, prompt: u64, pos: u64, token: u64, code: bool) {
+    if fixed(hp)+c.tokens.len()+16+24*hp.layers>=50000000 { c.overflow = true; return }
+    for v in [prompt,pos,token,if code { 1u64 } else { 0u64 }] { c.tokens.push_u32_le(v.to_u32()) }
+    for i in 0..(6*hp.layers) { c.tokens.push_u32_le(0) }
+}
+
+// Blood's IEEE binary16 narrowing uses round-to-nearest, ties-to-even.
+priv fn half(v: f32) -> u16 { std.f16.to_bits(std.f32.to_f16(v)) }
+
+pub fn Capture.route(mut c: Capture, l: u64, ids: [u16], weights: [f32], x: [f32]) {
+    if c.overflow { return }
+    let stride = 16+24*c.x.len()
+    let n = c.x[l].peak.len()
+    let nt = ids.len()/6
+    for t in 0..nt {
+        let at = c.tokens.len()-(nt-t)*stride+16+24*l
+        for j in 0..6 {
+            c.tokens.put_u16_le(at+2*j,ids[t*6+j])
+            c.tokens.put_u16_le(at+12+2*j,half(weights[t*6+j]))
+        }
+        c.x[l].add(0,x[t*n..(t+1)*n])
+    }
+}
+
+priv fn merge(mut dst: experts.Activation, src: experts.Activation) {
+    dst.count += src.count
+    for i in 0..dst.peak.len() {
+        dst.square[i] += src.square[i]
+        dst.absolute[i] += src.absolute[i]
+        dst.peak[i] = std.f32.max(dst.peak[i],src.peak[i])
+    }
+    for i in 0..64 { dst.hist[i] += src.hist[i] }
+}
+
+priv fn tensor(mut out: std.bytes.Bytes, s: experts.Activation) {
+    out.push_u64_le(s.count)
+    let count = std.num.max(s.count,1u64).to_f64()
+    for v in s.square { out.push_u16_le(half(std.f64.sqrt(v/count).to_f32())) }
+    for v in s.absolute { out.push_u16_le(half((v/count).to_f32())) }
+    for v in s.peak { out.push_u16_le(half(v)) }
+    for v in s.hist { out.push_u32_le(v.to_u32()) }
+}
+
+pub fn write(path: str, hp: ds.Hp, prompts: u64, lanes: [Capture]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = lanes[0]
+    let size = fixed(hp)+c.tokens.len()
+    assert !c.overflow && size<50000000
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("P2ST")
+    let nt = c.tokens.len()/(16+24*hp.layers)
+    for v in [1u64,hp.layers,6,hp.n,hp.ff,64,prompts,nt,0,0,0] { out.push_u32_le(v.to_u32()) }
+    out.push_bytes(c.tokens)
+    for l in 0..hp.layers {
+        tensor(mut out,c.x[l])
+        tensor(mut out,c.h[l])
+        let gate = experts.Activation.new(hp.ff)
+        for part in lanes { merge(mut gate,part.gates[l]) }
+        tensor(mut out,gate)
+    }
+    let digest = std.crypto.sha256(out.view_of())
+    out.push_str("END2")
+    out.push_bytes(digest)
+    assert out.len()==size
+    std.sys.Fs.write(path,out.into_vec())?
+}

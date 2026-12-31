@@ -1,0 +1,1344 @@
+namespace ds.num;
+
+// layer.sh selects the reference CPU backend in the private build tree.
+pub const X86: bool = false
+pub const ZEN: bool = false
+
+// GCC emits separate mul/add in the x86 HC and lightning-indexer loops.
+@inline(always)
+pub fn accumulate(x: f32, y: f32, sum: f32) -> f32 {
+    if X86 { sum + x*y } else { std.f32.fma(x, y, sum) }
+}
+
+// ggml-cpu/vec.cpp reduces BF16 and half keys with movehl/movehdup,
+// but ordinary F32 uses two horizontal adds (simd-mappings.h).
+@inline(always)
+priv fn horizontal(v: simd<f32, 8>, adjacent: bool) -> f32 {
+    let a = v.to_array()
+    let x = a[0] + a[4]
+    let y = a[1] + a[5]
+    let z = a[2] + a[6]
+    let w = a[3] + a[7]
+    if adjacent { (x+y)+(z+w) } else { (x+z)+(y+w) }
+}
+
+priv fn avx_dot(data: [u8], at: u64, a: [f32], b: [f32], n: u64, keys: bool) -> f32 {
+    if ZEN { return zen_dot(data, at, a, b, n, keys) }
+    let c = [std.simd.f32x8.splat(0.0); 4]
+    let i: u64 = 0
+    while i + 32 <= n {
+        for j in 0..4 {
+            let k = i + 8*j
+            let x = if data.len() > 0 { std.simd.f32x8.load(data, at + 4*k) } else { std.simd.f32x8.load_slice(a, k) }
+            c[j] = x.fma(std.simd.f32x8.load_slice(b, k), c[j])
+        }
+        i += 32
+    }
+    if keys {
+        while i + 8 <= n {
+            c[0] = std.simd.f32x8.load_slice(a, i).fma(std.simd.f32x8.load_slice(b, i), c[0])
+            i += 8
+        }
+    }
+    let v = if keys { (c[0]+c[1])+(c[2]+c[3]) } else { (c[0]+c[2])+(c[1]+c[3]) }
+    let sum = horizontal(v, !keys)
+    let wide_sum = sum.to_f64()
+    for j in i..n {
+        let x = if data.len() > 0 { wf(data, at + 4*j) } else { a[j] }
+        if keys { wide_sum += (x*b[j]).to_f64() } else { sum = std.f32.fma(x,b[j],sum) }
+    }
+    if keys { wide_sum.to_f32() } else { sum }
+}
+
+// Arithmetic of the reference graph on arm64 (ggml NEON kernels built by GCC, which fuses
+// a*b+c in plain C). Every function here states its order of operations because the layer is
+// checked against the reference bit for bit.
+
+@inline(always)
+pub fn bf(x: f32) -> u16 {
+    let b = x.to_bits()
+    if (b & 0x7fffffff) > 0x7f800000 { return ((b >> 16) | 64).to_u16() }
+    ((b + (0x7fff + ((b >> 16) & 1))) >> 16).to_u16()
+}
+
+@inline(always)
+pub fn unbf(h: u16) -> f32 { std.f32.from_bits(h.to_u32() << 16) }
+
+/// Double to half float bits, round to nearest even. Written out on integers so that the
+/// result does not depend on how a target lowers a narrowing float cast.
+pub fn half_of(x: f64) -> u16 {
+    let bits = x.to_bits()
+    let sign = ((bits >> 63) << 15).to_u16()
+    let mag = bits & 0x7fffffffffffffff
+    if mag == 0 { return sign }
+    if mag >= 0x7ff0000000000000 { return sign | (if mag > 0x7ff0000000000000 { 0x7e00 } else { 0x7c00 }) }
+    let biased = mag >> 52
+    if biased == 0 { return sign }
+    let man = (mag & 0xfffffffffffff) | 0x10000000000000
+    // exponent e = biased - 1023; halves are normal from e = -14.
+    let shift: u64 = if biased >= 1009 { 42 } else { 42 + (1009 - biased) }
+    if shift > 60 { return sign }
+    let m = man >> shift
+    let rem = man & ((1 << shift) - 1)
+    let mid: u64 = 1 << (shift - 1)
+    if rem > mid || (rem == mid && (m & 1) == 1) { m += 1 }
+    let out = if biased >= 1009 { ((biased - 1008) << 10) + (m - 1024) } else { m }
+    if out >= 0x7c00 { return sign | 0x7c00 }
+    sign | out.to_u16()
+}
+
+/// Half float bits to double, exact.
+pub fn wide(h: u16) -> f64 {
+    let e = ((h >> 10) & 31).to_u64()
+    let m = (h & 1023).to_u64()
+    let v = if e == 0 { m.to_f64() * std.f64.from_bits(0x3e70000000000000) }
+        else if e == 31 { if m == 0 { std.f64.from_bits(0x7ff0000000000000) } else { std.f64.from_bits(0x7ff8000000000000) } }
+        else { (1024 + m).to_f64() * std.f64.from_bits((e + 998) << 52) }
+    if (h >> 15) != 0 { -v } else { v }
+}
+
+@inline(always)
+pub fn half(x: f32) -> u16 { half_of(x.to_f64()) }
+
+@inline(always)
+pub fn unhalf(h: u16) -> f32 {
+    let v = h.to_u32()
+    let mag = v & 32767
+    if mag >= 1024 && mag < 31744 {
+        return std.f32.from_bits(((v & 32768) << 16) | ((mag + 114688) << 13))
+    }
+    wide(h).to_f32()
+}
+
+@inline(always)
+pub fn wf(data: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(data, at)) }
+
+@inline(always)
+pub fn wbf(data: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u16_le(data, at).to_u32() << 16) }
+
+/// One output of a BF16 matrix row times BF16 activations: float products summed in double,
+/// in column order.
+pub fn dot_bf(data: [u8], at: u64, x: [u16], n: u64) -> f32 {
+    let sum: f64 = 0.0
+    if ZEN { return zen_bf(data, at, x, n) }
+    let start: u64 = 0
+    if X86 {
+        let acc = [0.0f32; 32]
+        while start + 32 <= n {
+            for j in 0..32 {
+                acc[j] = std.f32.fma(wbf(data, at + 2*(start+j)), unbf(x[start+j]), acc[j])
+            }
+            start += 32
+        }
+        let v = [0.0f32; 8]
+        for j in 0..8 { v[j] = (acc[j]+acc[j+16])+(acc[j+8]+acc[j+24]) }
+        sum = horizontal(std.simd.f32x8.from_array(v), false).to_f64()
+    }
+    for i in start..n {
+        sum += (wbf(data, at + 2*i) * unbf(x[i])).to_f64()
+    }
+    sum.to_f32()
+}
+
+/// One output of a float matrix row: four 4-lane fused accumulators over 16 columns a step,
+/// then (s0+s2)+(s1+s3) lane by lane and (l0+l1)+(l2+l3); columns past a multiple of 16 are
+/// fused into the float sum one by one.
+pub fn dot_f32(data: [u8], at: u64, x: [f32], n: u64) -> f32 {
+    if X86 { return avx_dot(data, at, x, x, n, false) }
+    let acc = [0.0f32; 16]
+    let np = n & ~15
+    let i: u64 = 0
+    while i < np {
+        for k in 0..16 {
+            acc[k] = std.f32.fma(wf(data, at + 4*(i + k)), x[i + k], acc[k])
+        }
+        i += 16
+    }
+    let sum = reduce16(acc)
+    for j in np..n {
+        sum = std.f32.fma(wf(data, at + 4*j), x[j], sum)
+    }
+    sum
+}
+
+@inline(always)
+pub fn reduce16(acc: [f32; 16]) -> f32 {
+    let l = [0.0f32; 4]
+    for k in 0..4 {
+        l[k] = (acc[k] + acc[k + 8]) + (acc[k + 4] + acc[k + 12])
+    }
+    (l[0] + l[1]) + (l[2] + l[3])
+}
+
+/// Same shape of sum over two float vectors (the indexer scores).
+pub fn dot_ff(a: [f32], b: [f32], n: u64) -> f32 {
+    if X86 { return avx_dot([], 0, a, b, n, false) }
+    let lo = std.simd.f32x8.splat(0.0)
+    let hi = std.simd.f32x8.splat(0.0)
+    let np = n & ~15
+    let i: u64 = 0
+    while i < np {
+        lo = std.simd.f32x8.load_slice(a, i).fma(std.simd.f32x8.load_slice(b, i), lo)
+        hi = std.simd.f32x8.load_slice(a, i + 8).fma(std.simd.f32x8.load_slice(b, i + 8), hi)
+        i += 16
+    }
+    let x = lo.to_array()
+    let y = hi.to_array()
+    let l = [0.0f32; 4]
+    for k in 0..4 { l[k] = (x[k] + y[k]) + (x[k + 4] + y[k + 4]) }      // as reduce16
+    let sum = (l[0] + l[1]) + (l[2] + l[3])
+    for j in np..n {
+        sum = std.f32.fma(a[j], b[j], sum)
+    }
+    sum
+}
+
+/// Dot of half-float keys (already widened to float) with a float query, as the attention
+/// uses it: each chunk of 64 values goes through the float dot above and the chunk results are
+/// added in double.
+pub fn dot_keys(k: [f32], q: [f32], n: u64) -> f32 {
+    if X86 { return avx_dot([], 0, k, q, n, true) }
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let len = std.num.min(64, n - i)
+        sum += dot_ff(k[i..(i + len)], q[i..(i + len)], len).to_f64()
+        i += len
+    }
+    sum.to_f32()
+}
+
+/// out = x / sqrt(mean(x*x) + eps): float squares summed in double, one float scale.
+pub fn rms(x: [f32], n: u64, eps: f32, mut out: [f32], at: u64) {
+    let sum: f64 = 0.0
+    for i in 0..n {
+        sum += (x[i] * x[i]).to_f64()
+    }
+    let mean = (sum / n.to_f64()).to_f32()
+    let scale = 1.0 / std.f32.sqrt(mean + eps)
+    for i in 0..n {
+        out[at + i] = x[i] * scale
+    }
+}
+
+/// rms followed by the separate multiply with a float weight vector.
+pub fn rms_weight(x: [f32], n: u64, eps: f32, data: [u8], w: u64, mut out: [f32], at: u64) {
+    rms(x, n, eps, mut out, at)
+    for i in 0..n {
+        out[at + i] = out[at + i] * wf(data, w + 4*i)
+    }
+}
+
+@inline(always)
+pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + ds.libm.expf(-x)) }
+
+/// The NEON exp the reference softmax uses, one lane at a time.
+@overflow(wrap)
+pub fn vexp(x: f32) -> f32 {
+    let r = std.f32.from_bits(0x4b400000)
+    let z = std.f32.fma(x, std.f32.from_bits(0x3fb8aa3b), r)
+    let n = z - r
+    let b = std.f32.fma(-n, std.f32.from_bits(0x35bfbe8e), std.f32.fma(-n, std.f32.from_bits(0x3f317200), x))
+    let e = z.to_bits() << 23
+    let k = std.f32.from_bits(e + 0x3f800000)
+    let u = b * b
+    let j = std.f32.fma(
+        std.f32.fma(std.f32.fma(std.f32.from_bits(0x3c072010), b, std.f32.from_bits(0x3d2b9f17)), u,
+                    std.f32.fma(std.f32.from_bits(0x3e2aaf33), b, std.f32.from_bits(0x3efffedb))),
+        u, std.f32.from_bits(0x3f7ffff6) * b)
+    if !(std.f32.abs(n) > 126.0) { return std.f32.fma(j, k, k) }
+    let d: u32 = if n <= 0.0 { 0x82000000 } else { 0 }
+    let s1 = std.f32.from_bits(d + 0x7f000000)
+    let s2 = std.f32.from_bits(e - d)
+    if std.f32.abs(n) > 192.0 { return s1 * s1 }
+    std.f32.fma(s2, j, s2) * s1
+}
+
+/// Softmax of x[0..n] as the reference computes it on arm64: four values at a time with the
+/// vector exp, the rest with expf, the sum in double.
+pub fn soft_max(x: [f32], n: u64, mut y: [f32]) {
+    let max = std.f32.from_bits(0xff800000)
+    for i in 0..n { if x[i] > max { max = x[i] } }
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    if ZEN {
+        while i + 16 <= n {
+            for j in 0..16 { y[i+j] = vexp(x[i+j] - max) }
+            sum += horizontal(std.simd.f32x8.load_slice(y,i) + std.simd.f32x8.load_slice(y,i+8), false).to_f64()
+            i += 16
+        }
+    } else if X86 {
+        while i + 8 <= n {
+            for j in 0..8 { y[i+j] = vexp(x[i+j] - max) }
+            sum += horizontal(std.simd.f32x8.load_slice(y, i), false).to_f64()
+            i += 8
+        }
+    }
+    while !X86 && i + 3 < n {
+        let a = vexp(x[i] - max)
+        let b = vexp(x[i + 1] - max)
+        let c = vexp(x[i + 2] - max)
+        let e = vexp(x[i + 3] - max)
+        y[i] = a
+        y[i + 1] = b
+        y[i + 2] = c
+        y[i + 3] = e
+        sum += ((a + b) + (c + e)).to_f64()
+        i += 4
+    }
+    while i < n {
+        let v = ds.libm.expf(x[i] - max)
+        y[i] = v
+        sum += v.to_f64()
+        i += 1
+    }
+    let inv = (1.0f64 / sum).to_f32()
+    for j in 0..n { y[j] = y[j] * inv }
+}
+
+/// Settings of one rotary table: plain for window-only layers, YaRN for compressed layers.
+@derive(Copy)
+pub struct Rope {
+    dims: u64
+    theta_scale: f32
+    freq_scale: f32
+    ext: f32
+    mscale: f32
+    low: f32
+    high: f32
+}
+
+pub fn Rope.plain(dims: u64, base: f32) -> Rope {
+    Rope { dims, theta_scale: ds.libm.powf(base, -2.0 / dims.to_f32()), freq_scale: 1.0, ext: 0.0, mscale: 1.0, low: 0.0, high: 0.0 }
+}
+
+priv fn corr_dim(dims: u64, ctx: u64, rot: f32, base: f32) -> f32 {
+    let pi = std.f32.from_bits(0x40490fdb)
+    dims.to_f32() * ds.libm.logf(ctx.to_f32() / (rot * 2.0 * pi)) / (2.0 * ds.libm.logf(base))
+}
+
+pub fn Rope.yarn(dims: u64, base: f32, factor: f32, ctx: u64, beta_fast: f32, beta_slow: f32) -> Rope {
+    let freq_scale = 1.0 / factor
+    let start = std.f32.floor(corr_dim(dims, ctx, beta_fast, base))
+    let end = std.f32.ceil(corr_dim(dims, ctx, beta_slow, base))
+    let attn = 1.0 / std.f32.fma(0.1, ds.libm.logf(1.0 / freq_scale), 1.0)
+    Rope {
+        dims, theta_scale: ds.libm.powf(base, -2.0 / dims.to_f32()), freq_scale, ext: 1.0,
+        mscale: attn * std.f32.fma(0.1, ds.libm.logf(1.0 / freq_scale), 1.0),
+        low: std.f32.max(0.0, start), high: std.f32.min(dims.to_f32() - 1.0, end),
+    }
+}
+
+/// Rotates the pairs (i, i+1) of x[at .. at+dims] by the angles of position pos; back undoes it.
+pub fn rope(r: Rope, pos: u64, back: bool, mut x: [f32], at: u64) {
+    let theta = pos.to_f32()
+    let i: u64 = 0
+    while i < r.dims {
+        let interp = r.freq_scale * theta
+        let angle = interp
+        if r.ext != 0.0 {
+            let y = ((i / 2).to_f32() - r.low) / std.f32.max(0.001, r.high - r.low)
+            let mix = (1.0 - std.f32.min(1.0, std.f32.max(0.0, y))) * r.ext
+            angle = std.f32.fma(interp, 1.0 - mix, theta * mix)
+        }
+        let c = ds.libm.cosf(angle) * r.mscale
+        let s0 = ds.libm.sinf(angle) * r.mscale
+        let s = if back { -s0 } else { s0 }
+        let x0 = x[at + i]
+        let x1 = x[at + i + 1]
+        x[at + i] = if X86 { std.f32.fma(x0, c, -(x1 * s)) } else { std.f32.fma(-x1, s, x0 * c) }
+        x[at + i + 1] = std.f32.fma(x0, s, x1 * c)
+        theta = theta * r.theta_scale
+        i += 2
+    }
+}
+
+// ggml's AVX512 F32 tree, expressed as pairs of 8 lanes so load_slice
+// works for both float activations and byte-backed weight matrices.
+priv fn zen_dot(data: [u8], at: u64, a: [f32], b: [f32], n: u64, keys: bool) -> f32 {
+    let c = [std.simd.f32x8.splat(0.0); 8]
+    let i: u64 = 0
+    while i + 64 <= n {
+        for j in 0..8 {
+            let k = i + 8*j
+            let x = if data.len() > 0 { std.simd.f32x8.load(data, at + 4*k) } else { std.simd.f32x8.load_slice(a, k) }
+            c[j] = x.fma(std.simd.f32x8.load_slice(b, k), c[j])
+        }
+        i += 64
+    }
+    if keys {
+        while i + 16 <= n {
+            for j in 0..2 {
+                let k = i + 8*j
+                c[j] = std.simd.f32x8.load_slice(a,k).fma(std.simd.f32x8.load_slice(b,k),c[j])
+            }
+            i += 16
+        }
+    }
+    for j in 0..2 {
+        c[j] = if keys { (c[j]+c[j+2])+(c[j+4]+c[j+6]) } else { (c[j]+c[j+4])+(c[j+2]+c[j+6]) }
+    }
+    let sum = horizontal(c[0]+c[1], false)
+    let wide_sum = sum.to_f64()
+    // GCC vectorizes the products in the ggml F32 tail, adding in order.
+    for j in i..n {
+        let x = if data.len() > 0 { wf(data, at + 4*j) } else { a[j] }
+        if keys { wide_sum += (x*b[j]).to_f64() } else { sum += x*b[j] }
+    }
+    if keys { wide_sum.to_f32() } else { sum }
+}
+
+@inline(always)
+priv fn input32(x: [u16], i: u64) -> simd<u8,64> {
+    let buf = [0u8; 64]
+    std.simd.u16x16.load_slice(x,i).store(mut buf,0)
+    std.simd.u16x16.load_slice(x,i+16).store(mut buf,32)
+    std.simd.u8x64.load(buf,0)
+}
+
+@target_feature(x86: "avx512_bf16")
+priv fn zen_bf(d: [u8], at: u64, x: [u16], n: u64) -> f32 {
+    let a = std.simd.f32x16.splat(0.0)
+    let b = a
+    let i: u64 = 0
+    while i + 64 <= n {
+        a = std.simd.f32x16.bfdot(a,std.simd.u8x64.load(d,at+2*i),input32(x,i))
+        b = std.simd.f32x16.bfdot(b,std.simd.u8x64.load(d,at+2*i+64),input32(x,i+32))
+        i += 64
+    }
+    let sum = sum16(a).to_f64() + sum16(b).to_f64()
+    for j in i..n { sum += (wbf(d,at+2*j)*unbf(x[j])).to_f64() }
+    sum.to_f32()
+}
+
+// Used only when checking wide lowering on a machine without BF16.
+priv fn soft_bfdot(acc: simd<f32,16>, a: simd<u8,64>, b: simd<u8,64>) -> simd<f32,16> {
+    let v = std.simd.f32x16.to_array(acc)
+    let x = a.to_array()
+    let y = b.to_array()
+    for k in 0..16 {
+        for j in 0..2 {
+            let i = k*4 + (1-j)*2
+            v[k] = std.f32.fma(wbf(x,i),wbf(y,i),v[k])
+        }
+    }
+    std.simd.f32x16.from_array(v)
+}
+
+// A lane never crosses a scale group or an output-A activation group in
+// one tile. For unsafe shifts and partial tiles expand weights instead.
+pub fn rows(d: [u8], t: ds.Tensor, x: [u16], lo: u64, hi: u64, out: [std.sync.Atomic<u32>], base: u64) {
+    let n = t.cols
+    if t.kind != ds.moe.PACKED8 {
+        assert t.kind == ds.BF16
+        for r in lo..hi { out[base+r].store(dot_bf(d,t.at+2*r*n,x,n).to_bits(),.Relaxed) }
+        return
+    }
+    let input = [0u8; 16384]
+    let shifted = [0u8; 16384]
+    let expanded = [0.0f32; 8192]
+    let tile = [0.0f32; 8]
+    for j in 0..(n/32) { input32(x,32*j).store(mut input,64*j) }
+    let r = lo
+    let scales = t.at + t.len/1025*1024
+    while r < hi {
+        let stop = std.num.min(hi,(r/32+1)*32)
+        let sc = scales + (r/32)*(n/32)
+        if stop-r >= 8 && prepare_input(input,0,d,sc,n,mut shifted) {
+            while stop-r >= 8 {
+                tile8(d,t.at+r*n,n,shifted,mut tile,0)
+                for j in 0..8 { out[base+r+j].store(tile[j].to_bits(),.Relaxed) }
+                r += 8
+            }
+        }
+        if r < stop {
+            pack(input,0,n,mut expanded)
+            while r < stop {
+                out[base+r].store(dot(d,t.at+r*n,sc,expanded,n).to_bits(),.Relaxed)
+                r += 1
+            }
+        }
+    }
+}
+
+// ---- whole steps of a layer over slices ----
+// Known limits on lengths let the compiler drop the checks of each load.
+priv const LONGEST: u64 = 1048576
+
+// Vec elements inside a Lane are checked and tested for ownership one by one, which keeps a loop
+// over them scalar. These take slices, cut to their length first.
+
+/// v[i] for every value a lane reads after a meeting.
+pub fn take(f: [std.sync.Atomic<u32>], mut out: [f32]) {
+    assert f.len() == out.len()
+    for i in 0..out.len() { out[i] = std.f32.from_bits(f[i].load(.Relaxed)) }
+}
+
+pub fn give(x: [f32], out: [std.sync.Atomic<u32>]) {
+    assert x.len() == out.len()
+    for i in 0..x.len() { out[i].store(x[i].to_bits(), .Relaxed) }
+}
+
+/// bf for all values, without branches.
+@overflow(wrap)
+pub fn round_bf(x: [f32], mut out: [u16]) {
+    assert x.len() == out.len()
+    for i in 0..x.len() {
+        let b = x[i].to_bits()
+        let near = (b + 0x7fff + ((b >> 16) & 1)) >> 16
+        let v = if (b & 0x7fffffff) > 0x7f800000 { (b >> 16) | 64 } else { near }
+        out[i] = (v & 0xffff).to_u16()
+    }
+}
+
+pub fn widen_bf(x: [u16], mut out: [f32]) {
+    assert x.len() == out.len()
+    for i in 0..x.len() { out[i] = unbf(x[i]) }
+}
+
+/// Same bits as half for numbers, without branches.
+@overflow(wrap)
+pub fn halves(x: [f32], mut out: [u16]) {
+    assert x.len() == out.len()
+    for i in 0..x.len() {
+        let bits = x[i].to_bits()
+        let mag = bits & 0x7fffffff
+        let sign = (bits >> 16) & 0x8000
+        let normal = ((mag + 0xfff + ((mag >> 13) & 1)) >> 13) - 0x1c000
+        // The last bit of a float from 0.5 to 1 is that of the smallest half.
+        let tiny = (std.f32.from_bits(mag) + 0.5).to_bits() - 0x3f000000
+        let v = if mag < 0x38800000 { tiny } else { normal }
+        v = if mag >= 0x477ff000 { 0x7c00 } else { v }
+        v = if mag > 0x7f800000 { 0x7e00 } else { v }
+        out[i] = ((sign | v) & 0xffff).to_u16()
+    }
+}
+
+/// 16 floats as bytes on a cache line of their own. Wide loads that cross a line cost twice as much,
+/// and a Vec of bytes starts anywhere.
+@align(64)
+pub struct Line { b: [u8; 64] }
+
+pub fn lines(n: u64) -> Vec<Line> { [Line { b: [0u8; 64] } for i in 0..n] }
+
+/// Lines n floats take.
+pub fn lines_of(n: u64) -> u64 { (n + 15)/16 }
+
+pub fn float_at(x: [Line], i: u64) -> f32 { wf(x[i/16].b, 4*(i%16)) }
+
+pub fn to_lines(x: [f32], mut out: [Line]) {
+    assert out.len() == lines_of(x.len())
+    for i in 0..x.len() { std.bytes.store_u32_le_slice(mut out[i/16].b, 4*(i%16), x[i].to_bits()) }
+}
+
+/// Half floats to floats. Those that are neither normal nor zero take the slow way.
+pub fn widen_half(x: [u16], mut out: [Line]) {
+    assert out.len() == lines_of(x.len())
+    let odd = false
+    for k in 0..(x.len()/16) { if widen16(x[(16*k)..(16*k + 16)], mut out[k]) { odd = true } }
+    for i in (if odd { 0 } else { x.len()/16*16 })..x.len() {
+        std.bytes.store_u32_le_slice(mut out[i/16].b, 4*(i%16), unhalf(x[i]).to_bits())
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn widen16(x: [u16], mut out: Line) -> bool {
+    assert x.len() == 16
+    let a = std.simd.u32x8.from_array([
+        x[0].to_u32(), x[1].to_u32(), x[2].to_u32(), x[3].to_u32(), x[4].to_u32(), x[5].to_u32(), x[6].to_u32(), x[7].to_u32()])
+    let b = std.simd.u32x8.from_array([
+        x[8].to_u32(), x[9].to_u32(), x[10].to_u32(), x[11].to_u32(), x[12].to_u32(), x[13].to_u32(), x[14].to_u32(), x[15].to_u32()])
+    let (p, u) = widen8(a)
+    let (q, v) = widen8(b)
+    p.store(mut out.b, 0)
+    q.store(mut out.b, 32)
+    (u | v).any()
+}
+
+@inline(always) @overflow(wrap)
+priv fn widen8(h: simd<u32, 8>) -> (simd<u32, 8>, simd<bool, 8>) {
+    let mag = h & std.simd.u32x8.splat(0x7fff)
+    let zero = mag == std.simd.u32x8.splat(0)
+    let v = (mag + std.simd.u32x8.splat(114688)) << std.simd.u32x8.splat(13)
+    let odd = ((mag < std.simd.u32x8.splat(1024)) | (mag >= std.simd.u32x8.splat(31744))) & !zero
+    (std.simd.u32x8.select(zero, mag, v) | ((h ^ mag) << std.simd.u32x8.splat(16)), odd)
+}
+
+/// Shared half floats to floats, whole vectors at a time. Nobody may store to x meanwhile: the lanes
+/// have met since the last store and meet again before the next one.
+pub fn widen_shared(x: [std.sync.Atomic<u16>], mut out: [Line]) {
+    assert x.len() == 16*out.len()
+    for k in 0..out.len() {
+        let h = std.simd.u16x16.load_settled(x, 16*k).to_array()
+        for i in 0..16 { std.bytes.store_u32_le_slice(mut out[k].b, 4*i, std.f16.from_bits(h[i]).to_f32().to_bits()) }
+    }
+}
+
+pub fn take_half(from: [std.sync.Atomic<u16>], mut out: [u16]) {
+    assert from.len() == out.len()
+    for i in 0..out.len() { out[i] = from[i].load(.Relaxed) }
+}
+
+/// The sum of the squares of x, each rounded to a float, added as doubles in any order.
+priv fn square_sum(x: [f32]) -> f64 {
+    let a = std.simd.f64x4.splat(0.0)
+    let b = a
+    let c = a
+    let e = a
+    let i: u64 = 0
+    while i + 16 <= x.len() {
+        let u = std.simd.f32x8.load_slice(x, i)
+        let v = std.simd.f32x8.load_slice(x, i + 8)
+        let p = (u*u).to_array()
+        let q = (v*v).to_array()
+        a = a + std.simd.f64x4.from_array([p[0].to_f64(), p[1].to_f64(), p[2].to_f64(), p[3].to_f64()])
+        b = b + std.simd.f64x4.from_array([p[4].to_f64(), p[5].to_f64(), p[6].to_f64(), p[7].to_f64()])
+        c = c + std.simd.f64x4.from_array([q[0].to_f64(), q[1].to_f64(), q[2].to_f64(), q[3].to_f64()])
+        e = e + std.simd.f64x4.from_array([q[4].to_f64(), q[5].to_f64(), q[6].to_f64(), q[7].to_f64()])
+        i += 16
+    }
+    let sum = std.simd.f64x4.reduce_add((a + b) + (c + e))
+    for j in i..x.len() { sum += (x[j]*x[j]).to_f64() }
+    sum
+}
+
+/// The factor of rms. The reference adds the squares one by one. Any order of n such terms, none
+/// negative, is within n*2^-53 of the true sum, so for n up to 2^16 two orders are within a factor
+/// 1 +- 2^-36 of each other. Where both ends of that range round to the same float mean, so
+/// does the reference's sum. Otherwise (one time in thousands) add in its order.
+pub fn rms_scale(x: [f32], eps: f32) -> f32 {
+    let n = x.len()
+    let mean: f32 = 0.0
+    let sure = false
+    if n <= 65536 {
+        let sum = square_sum(x)
+        let slack = std.f64.from_bits(0x3db0000000000000)       // 2^-36
+        mean = ((sum - sum*slack)/n.to_f64()).to_f32()
+        sure = mean == ((sum + sum*slack)/n.to_f64()).to_f32() && (mean.to_bits() & 0x7f800000) != 0x7f800000
+    }
+    if !sure {
+        let sum: f64 = 0.0
+        for i in 0..n { sum += (x[i]*x[i]).to_f64() }
+        mean = (sum/n.to_f64()).to_f32()
+    }
+    1.0/std.f32.sqrt(mean + eps)
+}
+
+/// out = rms(x) times the float weights at d[w..].
+pub fn norm(x: [f32], eps: f32, d: [u8], w: u64, mut out: [f32]) {
+    let n = x.len()
+    let scale = rms_scale(x, eps)
+    assert n <= LONGEST && out.len() == n
+    let weights = d[w..(w + 4*n)]
+    let k = std.simd.f32x8.splat(scale)
+    let i: u64 = 0
+    while i + 8 <= n {
+        (std.simd.f32x8.load_slice(x, i)*k*std.simd.f32x8.load(weights, 4*i)).store_slice(mut out, i)
+        i += 8
+    }
+    for j in i..n { out[j] = x[j]*scale*wf(weights, 4*j) }
+}
+
+/// Eight BF16 weights as floats: one load, where eight checked ones kept the loop scalar. The sign bits that the
+/// widening adds are shifted out.
+@inline(always) @overflow(wrap)
+priv fn high8(w: [u8], at: u64) -> simd<f32, 8> {
+    let bits = [0u8; 32]
+    (std.simd.i32x8.widen_i16(std.simd.i16x8.load(w, at)) << std.simd.i32x8.splat(16)).store(mut bits, 0)
+    std.simd.f32x8.load(bits, 0)
+}
+
+// Keep the FP32 router's accumulator grouping on both x86 paths.
+pub fn router_high(d: [u8], at: u64, x: [f32]) -> f32 {
+    let w = d[at..(at+2*x.len())]
+    let c = [std.simd.f32x8.splat(0.0);8]
+    let ways = if ZEN { 8u64 } else { 4u64 }
+    for block in 0..(x.len()/(ways*8)) {
+        for j in 0..ways {
+            let k = (block*ways+j)*8
+            c[j] = high8(w,2*k).fma(std.simd.f32x8.load_slice(x,k),c[j])
+        }
+    }
+    if ZEN { for j in 0..4 { c[j] = c[j]+c[j+4] } }
+    horizontal((c[0]+c[2])+(c[1]+c[3]),!ZEN)
+}
+
+/// router_high of x*scale without writing x*scale down: the same products, rounded the same, in the same order.
+pub fn mix_high(d: [u8], at: u64, x: [f32], scale: f32) -> f32 {
+    let w = d[at..(at+2*x.len())]
+    let s = std.simd.f32x8.splat(scale)
+    let c = [std.simd.f32x8.splat(0.0);8]
+    let ways = if ZEN { 8u64 } else { 4u64 }
+    for block in 0..(x.len()/(ways*8)) {
+        for j in 0..ways {
+            let k = (block*ways+j)*8
+            c[j] = high8(w,2*k).fma(std.simd.f32x8.load_slice(x,k)*s,c[j])
+        }
+    }
+    if ZEN { for j in 0..4 { c[j] = c[j]+c[j+4] } }
+    horizontal((c[0]+c[2])+(c[1]+c[3]),!ZEN)
+}
+
+/// dot_f32 of a weight row with x*scale, without writing x*scale down.
+pub fn dot_scaled(d: [u8], at: u64, x: [f32], scale: f32) -> f32 {
+    let n = x.len()
+    if !ZEN || n % 64 != 0 {
+        let flat = [x[i]*scale for i in 0..n]
+        return dot_f32(d, at, flat, n)
+    }
+    assert n <= LONGEST
+    let w = d[at..(at + 4*n)]
+    let k = std.simd.f32x8.splat(scale)
+    let c0 = std.simd.f32x8.splat(0.0)
+    let c1 = c0
+    let c2 = c0
+    let c3 = c0
+    let c4 = c0
+    let c5 = c0
+    let c6 = c0
+    let c7 = c0
+    let i: u64 = 0
+    while i < n {
+        c0 = std.simd.f32x8.load(w, 4*i).fma(std.simd.f32x8.load_slice(x, i)*k, c0)
+        c1 = std.simd.f32x8.load(w, 4*i + 32).fma(std.simd.f32x8.load_slice(x, i + 8)*k, c1)
+        c2 = std.simd.f32x8.load(w, 4*i + 64).fma(std.simd.f32x8.load_slice(x, i + 16)*k, c2)
+        c3 = std.simd.f32x8.load(w, 4*i + 96).fma(std.simd.f32x8.load_slice(x, i + 24)*k, c3)
+        c4 = std.simd.f32x8.load(w, 4*i + 128).fma(std.simd.f32x8.load_slice(x, i + 32)*k, c4)
+        c5 = std.simd.f32x8.load(w, 4*i + 160).fma(std.simd.f32x8.load_slice(x, i + 40)*k, c5)
+        c6 = std.simd.f32x8.load(w, 4*i + 192).fma(std.simd.f32x8.load_slice(x, i + 48)*k, c6)
+        c7 = std.simd.f32x8.load(w, 4*i + 224).fma(std.simd.f32x8.load_slice(x, i + 56)*k, c7)
+        i += 64
+    }
+    horizontal(((c0 + c4) + (c2 + c6)) + ((c1 + c5) + (c3 + c7)), false)
+}
+
+/// The rotations of one position, for all heads.
+pub struct Turn { c: [f32; 64], s: [f32; 64], dims: u64 }
+
+pub fn Rope.turn(r: Rope, pos: u64) -> Turn {
+    assert r.dims <= 128
+    let t = Turn { c: [0.0f32; 64], s: [0.0f32; 64], dims: r.dims }
+    let theta = pos.to_f32()
+    let i: u64 = 0
+    while i < r.dims {
+        let interp = r.freq_scale*theta
+        let angle = interp
+        if r.ext != 0.0 {
+            let y = ((i/2).to_f32() - r.low)/std.f32.max(0.001, r.high - r.low)
+            let mix = (1.0 - std.f32.min(1.0, std.f32.max(0.0, y)))*r.ext
+            angle = std.f32.fma(interp, 1.0 - mix, theta*mix)
+        }
+        t.c[i/2] = ds.libm.cosf(angle)*r.mscale
+        t.s[i/2] = ds.libm.sinf(angle)*r.mscale
+        theta = theta*r.theta_scale
+        i += 2
+    }
+    t
+}
+
+/// rope on the last dims values of x.
+pub fn turn(t: Turn, back: bool, mut x: [f32]) {
+    let at = x.len() - t.dims
+    for k in 0..(t.dims/2) {
+        let c = t.c[k]
+        let s = if back { -t.s[k] } else { t.s[k] }
+        let x0 = x[at + 2*k]
+        let x1 = x[at + 2*k + 1]
+        x[at + 2*k] = if X86 { std.f32.fma(x0, c, -(x1*s)) } else { std.f32.fma(-x1, s, x0*c) }
+        x[at + 2*k + 1] = std.f32.fma(x0, s, x1*c)
+    }
+}
+
+/// _mm512_reduce_add_ps: upper half onto lower half, three times.
+@inline(always)
+priv fn total(v: simd<f32, 16>) -> f32 {
+    let x = std.simd.f32x16.to_array(v)
+    horizontal(std.simd.f32x8.from_array([x[0],x[1],x[2],x[3],x[4],x[5],x[6],x[7]]) +
+               std.simd.f32x8.from_array([x[8],x[9],x[10],x[11],x[12],x[13],x[14],x[15]]), false)
+}
+
+/// Can attention use the wide loops below.
+pub fn wide_heads(n: u64) -> bool { ZEN && n % 64 == 0 }
+
+/// s[k] = dot_keys(key k, q)*scale.
+pub fn key_scores(keys: [Line], q: [Line], scale: f32, mut s: [f32]) {
+    let n = q.len()
+    let count = s.len()
+    assert n % 4 == 0 && keys.len() == count*n
+    for k in 0..count {
+        let row = keys[(k*n)..((k + 1)*n)]
+        let a = std.simd.f32x16.splat(0.0)
+        let b = a
+        let c = a
+        let e = a
+        for j in 0..(n/4) {
+            let i = 4*j
+            a = std.simd.f32x16.fma(std.simd.f32x16.load(row[i].b, 0), std.simd.f32x16.load(q[i].b, 0), a)
+            b = std.simd.f32x16.fma(std.simd.f32x16.load(row[i + 1].b, 0), std.simd.f32x16.load(q[i + 1].b, 0), b)
+            c = std.simd.f32x16.fma(std.simd.f32x16.load(row[i + 2].b, 0), std.simd.f32x16.load(q[i + 2].b, 0), c)
+            e = std.simd.f32x16.fma(std.simd.f32x16.load(row[i + 3].b, 0), std.simd.f32x16.load(q[i + 3].b, 0), e)
+        }
+        s[k] = total((a + b) + (c + e))*scale
+    }
+}
+
+/// The streaming softmax over scores s: w[k] is the weight of value k, and before it is added
+/// the sum so far shrinks by cut[k], or stays where that is negative. st is as in attend.
+pub fn stream(s: [f32], mut w: [f32], mut cut: [f32], mut st: [f32; 2]) {
+    let n = s.len()
+    assert w.len() == n && cut.len() == n
+    let top = st[0]
+    let sum = st[1]
+    for k in 0..n {
+        if s[k] > top {
+            let ms = ds.libm.expf(top - s[k])
+            top = s[k]
+            cut[k] = ms
+            w[k] = 1.0
+            sum = std.f32.fma(sum, ms, 1.0)
+        } else {
+            let vs = ds.libm.expf(s[k] - top)
+            cut[k] = -1.0
+            w[k] = vs
+            sum = std.f32.fma(sum, 1.0, vs)
+        }
+    }
+    st[0] = top
+    st[1] = sum
+}
+
+pub fn shrink(mut x: [f32], k: f32) { for i in 0..x.len() { x[i] = x[i]*k } }
+
+/// acc = the values with the weights of stream, one fused step per value in their order. Up to
+/// four values go through registers together where nothing is rescaled between them.
+pub fn blend(keys: [Line], w: [f32], cut: [f32], mut acc: [Line]) {
+    let n = acc.len()
+    let count = w.len()
+    assert keys.len() == n*count && cut.len() == count
+    let k: u64 = 0
+    while k < count {
+        if cut[k] >= 0.0 {
+            let c = std.simd.f32x8.splat(cut[k])
+            for i in 0..n {
+                (std.simd.f32x8.load(acc[i].b, 0)*c).store(mut acc[i].b, 0)
+                (std.simd.f32x8.load(acc[i].b, 32)*c).store(mut acc[i].b, 32)
+            }
+        }
+        let w0 = std.simd.f32x8.splat(w[k])
+        let r0 = keys[(n*k)..(n*(k + 1))]
+        if k + 4 <= count && cut[k + 1] < 0.0 && cut[k + 2] < 0.0 && cut[k + 3] < 0.0 {
+            let r1 = keys[(n*(k + 1))..(n*(k + 2))]
+            let r2 = keys[(n*(k + 2))..(n*(k + 3))]
+            let r3 = keys[(n*(k + 3))..(n*(k + 4))]
+            let w1 = std.simd.f32x8.splat(w[k + 1])
+            let w2 = std.simd.f32x8.splat(w[k + 2])
+            let w3 = std.simd.f32x8.splat(w[k + 3])
+            for i in 0..n {
+                let u = std.simd.f32x8.load(r0[i].b, 0).fma(w0, std.simd.f32x8.load(acc[i].b, 0))
+                let v = std.simd.f32x8.load(r0[i].b, 32).fma(w0, std.simd.f32x8.load(acc[i].b, 32))
+                u = std.simd.f32x8.load(r1[i].b, 0).fma(w1, u)
+                v = std.simd.f32x8.load(r1[i].b, 32).fma(w1, v)
+                u = std.simd.f32x8.load(r2[i].b, 0).fma(w2, u)
+                v = std.simd.f32x8.load(r2[i].b, 32).fma(w2, v)
+                std.simd.f32x8.load(r3[i].b, 0).fma(w3, u).store(mut acc[i].b, 0)
+                std.simd.f32x8.load(r3[i].b, 32).fma(w3, v).store(mut acc[i].b, 32)
+            }
+            k += 4
+        } else {
+            for i in 0..n {
+                std.simd.f32x8.load(r0[i].b, 0).fma(w0, std.simd.f32x8.load(acc[i].b, 0)).store(mut acc[i].b, 0)
+                std.simd.f32x8.load(r0[i].b, 32).fma(w0, std.simd.f32x8.load(acc[i].b, 32)).store(mut acc[i].b, 32)
+            }
+            k += 1
+        }
+    }
+}
+
+/// The input of a matrix product, prepared once for all rows.
+pub struct Input {
+    panel: Vec<i32>
+    x: Vec<u16>
+    b: Vec<u8>       // the bytes of x
+    lo: Vec<i32>     // smallest and largest exponent of each 32 values that are not zero
+    hi: Vec<i32>
+    q: Vec<u8>       // for F4: the activations of the whole batch, all kept in its first Input
+    unit: Vec<f32>
+    sum: Vec<i32>
+}
+
+pub fn Input.new() -> Input { Input { panel: [], x: [], b: [], lo: [], hi: [], q: [], unit: [], sum: [] } }
+
+/// Token t of nt for a matrix of this kind. xs: the inputs of all of them.
+pub fn prepare_token(mut xs: [Input], t: u64, nt: u64, x: [u16], kind: u32, also_exact: bool) {
+    if kind != F4 && !pair_kind(kind) { xs[t].prepare(x,kind,also_exact); return }
+    if also_exact { xs[t].set(x) }
+    xs[0].quantize(x,t,nt)
+    if pair_kind(kind) { pair_order(mut xs[0].q[t*x.len()..(t+1)*x.len()]) }
+}
+
+// One VBMI shuffle for two activation blocks. Within each 32-byte block,
+// put the sixteen even columns first, followed by the sixteen odd ones.
+@target_feature(x86: "avx512_vbmi")
+priv fn pair_order(mut q: [u8]) {
+    for k in 0..q.len()/64 {
+        let a = std.simd.u8x64.load(q,64*k).to_array()
+        let b = std.simd.u8x64.from_array([
+            a[0], a[2], a[4], a[6], a[8], a[10], a[12], a[14],
+            a[16], a[18], a[20], a[22], a[24], a[26], a[28], a[30],
+            a[1], a[3], a[5], a[7], a[9], a[11], a[13], a[15],
+            a[17], a[19], a[21], a[23], a[25], a[27], a[29], a[31],
+            a[32], a[34], a[36], a[38], a[40], a[42], a[44], a[46],
+            a[48], a[50], a[52], a[54], a[56], a[58], a[60], a[62],
+            a[33], a[35], a[37], a[39], a[41], a[43], a[45], a[47],
+            a[49], a[51], a[53], a[55], a[57], a[59], a[61], a[63]])
+        b.store(mut q,64*k)
+    }
+    if q.len()%64 != 0 {
+        let at = q.len()-32
+        let a = [0u8;32]
+        for i in 0..32 { a[i] = q[at+i] }
+        for i in 0..16 { q[at+i] = a[2*i]; q[at+16+i] = a[2*i+1] }
+    }
+}
+
+priv fn Input.quantize(mut v: Input, x: [u16], t: u64, nt: u64) {
+    let n = x.len()
+    let blocks = n/32
+    if v.q.len() < nt*n {
+        assert t == 0
+        v.q = Vec.filled<u8>(nt*n,0)
+        v.unit = Vec.filled<f32>(nt*blocks,0.0)
+        v.sum = Vec.filled<i32>(nt*blocks,0)
+    }
+    let wide = [0.0f32;8192]
+    widen_bf(x,mut wide[0..n])
+    experts.quantize_input(wide[0..n],mut v.q[t*n..(t+1)*n],mut v.unit[t*blocks..(t+1)*blocks],mut v.sum[t*blocks..(t+1)*blocks])
+}
+
+/// Rows [lo, hi), whole strips, of an F4 matrix times the nt vectors that quantize left in v.
+priv fn fast_rows(d: [u8], t: ds.Tensor, v: Input, nt: u64, lo: u64, hi: u64,
+                  out: [std.sync.Atomic<u32>], base: u64, stride: u64) {
+    assert lo%16 == 0 && hi%16 == 0 && nt <= 32
+    let n = t.cols
+    let y = [0.0f32;512]
+    let r = lo
+    while r < hi {
+        for i in 0..16*nt { y[i] = 0.0 }
+        experts.apply_bits4(d,t.at,n,r,16,nt,v.q[0..nt*n],v.unit[0..nt*n/32],v.sum[0..nt*n/32],mut y[0..16*nt],16)
+        for k in 0..nt { give(y[16*k..16*k+16],out[base+k*stride+r..base+k*stride+r+16]) }
+        r += 16
+    }
+}
+
+pub fn Input.set(mut v: Input, x: [u16]) {
+    let n = x.len()
+    if v.x.len() != n {
+        v.x = Vec.filled<u16>(n, 0)
+        v.b = Vec.filled<u8>(2*n, 0)
+        v.lo = Vec.filled<i32>(n/32, 0)
+        v.hi = Vec.filled<i32>(n/32, 0)
+    }
+    ready(x, mut v.x[0..n], mut v.b[0..(2*n)], mut v.lo[0..(n/32)], mut v.hi[0..(n/32)])
+}
+
+@overflow(wrap)
+priv fn ready(x: [u16], mut copy: [u16], mut b: [u8], mut lo: [i32], mut hi: [i32]) {
+    let n = x.len()
+    assert copy.len() == n && b.len() == 2*n && lo.len() == n/32 && hi.len() == n/32
+    for i in 0..n { copy[i] = x[i] }
+    for i in (n/16*16)..n { std.bytes.store_u16_le_slice(mut b, 2*i, x[i]) }
+    for i in 0..(n/16) { std.simd.u16x16.load_slice(x, 16*i).store(mut b, 32*i) }
+    for k in 0..(n/32) {
+        let block = x[(32*k)..(32*k + 32)]
+        let least: u16 = 1000
+        let most: u16 = 0
+        for i in 0..32 {
+            let mag = block[i] & 32767
+            // Zero fits anywhere; what is subnormal or not finite fits nowhere.
+            let e = mag >> 7
+            let down = if mag == 0 { 1000u16 } else { e }
+            least = if down < least { down } else { least }
+            most = if e > most { e } else { most }
+        }
+        lo[k] = if least == 0 { -1000 } else { least.to_i32() }
+        hi[k] = if most == 255 { 1000 } else { most.to_i32() }
+    }
+}
+
+/// prepare_input with the exponent range known. False under the same conditions.
+@overflow(wrap)
+priv fn shift_input(v: Input, scales: [u8], mut shifted: [u8]) -> bool {
+    let blocks = scales.len()
+    let b: [u8] = v.b[0..(64*blocks)]
+    let lo: [i32] = v.lo[0..blocks]
+    let hi: [i32] = v.hi[0..blocks]
+    assert shifted.len() == 64*blocks
+    for k in 0..blocks {
+        let s = scales[k].to_i32()
+        if s < 10 || s > 246 || lo[k] + s < 137 || hi[k] + s > 372 { return false }
+    }
+    let zero = std.simd.i16x16.splat(0)
+    let mags = std.simd.i16x16.splat(32767)
+    for k in 0..blocks {
+        let add = std.simd.i16x16.splat((scales[k].to_i16() - 127) << 7)
+        let p = std.simd.i16x16.load(b, 64*k)
+        let q = std.simd.i16x16.load(b, 64*k + 32)
+        std.simd.i16x16.select((p & mags) == zero, p, p + add).store(mut shifted, 64*k)
+        std.simd.i16x16.select((q & mags) == zero, q, q + add).store(mut shifted, 64*k + 32)
+    }
+    true
+}
+
+/// dot_bf of a row of n = 64k weights with prepared input bytes.
+@target_feature(x86: "avx512_bf16")
+pub fn dot_bytes(w: [u8], x: [u8]) -> f32 {
+    let n = w.len()
+    assert ZEN && n % 128 == 0 && x.len() == n
+    let a = std.simd.f32x16.splat(0.0)
+    let b = a
+    let i: u64 = 0
+    while i < n {
+        a = std.simd.f32x16.bfdot(a, std.simd.u8x64.load(w, i), std.simd.u8x64.load(x, i))
+        b = std.simd.f32x16.bfdot(b, std.simd.u8x64.load(w, i + 64), std.simd.u8x64.load(x, i + 64))
+        i += 128
+    }
+    (total(a).to_f64() + total(b).to_f64()).to_f32()
+}
+
+/// Rows [lo, hi) of a matrix times each input, into out[base + token*stride + row]. The rows of a
+/// scale group stay in the cache from one input to the next.
+pub fn product(d: [u8], t: ds.Tensor, xs: [Input], lo: u64, hi: u64,
+               out: [std.sync.Atomic<u32>], base: u64, stride: u64, mut shifted: [u8]) {
+    if pair_kind(t.kind) {
+        ds.fq.pair_rows(d,t,xs[0].q,xs[0].unit,xs[0].sum,xs.len(),lo,hi,out,base,stride)
+        return
+    }
+    if t.kind == F4 { fast_rows(d,t,xs[0],xs.len(),lo,hi,out,base,stride); return }
+    if t.kind == D4 || t.kind == D8 {
+        assert lo%16 == 0 && hi%16 == 0
+        let size = t.cols/64*(if t.kind == D4 { D4_BLOCK } else { D8_BLOCK })
+        for r in (lo/16)..(hi/16) {
+            let w = d[(t.at+r*size)..(t.at+(r+1)*size)]
+            if t.kind == D4 { dense(w,xs,true,out,base+16*r,stride) }
+            else { dense(w,xs,false,out,base+16*r,stride) }
+        }
+        return
+    }
+    let n = t.cols
+    if ZEN && t.kind == ds.BF16 && n % 64 == 0 {
+        for r in lo..hi {
+            let w = d[(t.at + 2*r*n)..(t.at + 2*(r + 1)*n)]
+            for k in 0..xs.len() { out[base + k*stride + r].store(dot_bytes(w, xs[k].b[0..(2*n)]).to_bits(), .Relaxed) }
+        }
+        return
+    }
+    if !ZEN || t.kind != ds.moe.PACKED8 || n % 64 != 0 {
+        let r = lo
+        while r < hi {
+            let stop = std.num.min(hi, (r/8 + 1)*8)
+            for k in 0..xs.len() { rows(d, t, xs[k].x, r, stop, out, base + k*stride) }
+            r = stop
+        }
+        return
+    }
+    let scales = t.at + t.len/1025*1024
+    let r = lo
+    while r < hi {
+        let stop = std.num.min(hi, (r/32 + 1)*32)
+        let sc = scales + (r/32)*(n/32)
+        for k in 0..xs.len() {
+            let to = base + k*stride
+            let whole = (stop - r)/8*8
+            if whole > 0 && shift_input(xs[k], d[sc..(sc + n/32)], mut shifted[0..(2*n)]) {
+                let y = [0.0f32; 32]
+                if n <= SERIAL { serial(d[(t.at + r*n)..(t.at + (r + whole)*n)], n, shifted[0..(2*n)], mut y[0..whole]) }
+                else {
+                    let i: u64 = 0
+                    while i < whole { tile8(d, t.at + (r + i)*n, n, shifted, mut y, i); i += 8 }
+                }
+                give(y[0..whole], out[(to + r)..(to + r + whole)])
+                if whole < stop - r { rows(d, t, xs[k].x, r + whole, stop, out, to) }
+            } else { rows(d, t, xs[k].x, r, stop, out, to) }
+        }
+        r = stop
+    }
+}
+
+// Rows up to this long go one after the other: eight short rows side by side are eight streams
+// the hardware does not prefetch well.
+priv const SERIAL: u64 = 1280
+
+@target_feature(x86: "avx512_vbmi", x86: "avx512_bf16")
+@overflow(wrap)
+priv fn serial(w: [u8], n: u64, shifted: [u8], mut out: [f32]) {
+    assert n % 64 == 0 && shifted.len() == 2*n && w.len() == n*out.len()
+    let lo0 = std.simd.u8x64.from_array([
+        0,0,128,192,0,32,64,96,128,144,160,176,192,208,224,240,
+        0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,
+        0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,
+        0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240])
+    let lo1 = std.simd.u8x64.from_array([
+        0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,
+        0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,
+        0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,
+        0,16,32,48,64,80,96,112,128,144,160,176,192,208,224,240])
+    let hi0 = std.simd.u8x64.from_array([
+        0,59,59,59,60,60,60,60,60,60,60,60,60,60,60,60,
+        61,61,61,61,61,61,61,61,61,61,61,61,61,61,61,61,
+        62,62,62,62,62,62,62,62,62,62,62,62,62,62,62,62,
+        63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63])
+    let hi1 = std.simd.u8x64.from_array([
+        64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
+        65,65,65,65,65,65,65,65,65,65,65,65,65,65,65,65,
+        66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,
+        67,67,67,67,67,67,67,67,67,67,67,67,67,67,67,67])
+    let first = std.simd.u8x64.from_array([
+        0,64,1,65,2,66,3,67,4,68,5,69,6,70,7,71,
+        8,72,9,73,10,74,11,75,12,76,13,77,14,78,15,79,
+        16,80,17,81,18,82,19,83,20,84,21,85,22,86,23,87,
+        24,88,25,89,26,90,27,91,28,92,29,93,30,94,31,95])
+    let second = std.simd.u8x64.from_array([
+        32,96,33,97,34,98,35,99,36,100,37,101,38,102,39,103,
+        40,104,41,105,42,106,43,107,44,108,45,109,46,110,47,111,
+        48,112,49,113,50,114,51,115,52,116,53,117,54,118,55,119,
+        56,120,57,121,58,122,59,123,60,124,61,125,62,126,63,127])
+    let sign = std.simd.u8x64.splat(128)
+    for r in 0..out.len() {
+        // Walk one contiguous stream across rows. The caller sliced w at
+        // the scale group boundary, so hints cannot enter the next chunk.
+        let a = std.simd.f32x16.splat(0.0)
+        let b = a
+        let j: u64 = 0
+        while j < n {
+            let c = std.simd.u8x64.load_ahead(w, r*n+j)
+            let l = std.simd.u8x64.perm2(lo0, c, lo1)
+            let h = std.simd.u8x64.perm2(hi0, c, hi1) | (c & sign)
+            a = std.simd.f32x16.bfdot(a, std.simd.u8x64.perm2(l, first, h), std.simd.u8x64.load(shifted, 2*j))
+            b = std.simd.f32x16.bfdot(b, std.simd.u8x64.perm2(l, second, h), std.simd.u8x64.load(shifted, 2*j + 64))
+            j += 64
+        }
+        out[r] = ((0.0f64 + total(a).to_f64()) + total(b).to_f64()).to_f32()
+    }
+}
+
+// A strip is 16 rows. Every block holds 64 columns, with the largest magnitude
+// of each row in BF16, whose share of 7 or 127 is the scale, followed by vectors of four consecutive columns per dword.
+// For D4 the next four columns occupy the high nibbles.
+pub const D4: u32 = 0xfe000004
+pub const D8: u32 = 0xfe000008
+pub const D4_BLOCK: u64 = 544
+pub const D8_BLOCK: u64 = 1056
+// Strips of experts.fast_pack in 4 bits, with a scale byte for 32 columns of a row.
+pub const F4: u32 = 0xfe000014
+
+pub const PAIR4: u32 = 0xfe000024
+// On a packed q_b the low two bytes carry head and rotary widths in strips.
+pub const MIX344: u32 = 0xfd000000
+
+@inline(always)
+pub fn pair_kind(kind: u32) -> bool { kind == PAIR4 || (kind & 0xffff0000) == MIX344 }
+
+/// Whether lanes have to split a matrix between strips of 16 rows.
+@inline(always)
+pub fn in_strips(kind: u32) -> bool { kind == D4 || kind == D8 || kind == F4 || pair_kind(kind) }
+
+@inline(always)
+pub fn nearest(x: f32) -> i32 {
+    (x + (if x < 0.0 { -0.5f32 } else { 0.5f32 })).to_i32()
+}
+
+@overflow(wrap)
+pub fn Input.prepare(mut v: Input, x: [u16], kind: u32, also_exact: bool) {
+    if also_exact || (kind != D4 && kind != D8) { v.set(x) }
+    if kind != D4 && kind != D8 { return }
+    let blocks = x.len()/64
+    if v.panel.len() != 18*blocks { v.panel = Vec.filled<i32>(18*blocks,0) }
+    for k in 0..blocks {
+        let a = x[64*k..64*k+64]
+        let peak: u16 = 0
+        for j in 0..64 { peak = std.num.max(peak,a[j]&32767) }
+        let scale = unbf(peak)/127.0
+        let inv = if peak == 0 { 0.0f32 } else { 1.0f32/scale }
+        let sum = 0i32
+        for j in 0..16 {
+            let word = 0i32
+            for i in 0..4 {
+                let q = nearest(unbf(a[4*j+i])*inv)
+                sum += q
+                word = word | ((q&255) << (8*i.to_i32()))
+            }
+            v.panel[18*k+j] = word
+        }
+        // Unsigned weights have a constant bias. Remove it once per block.
+        v.panel[18*k+16] = sum*(if kind == D4 { -8i32 } else { -128i32 })
+        v.panel[18*k+17] = scale.to_bits().to_i32()
+    }
+}
+priv fn broadcast(v: i32) -> simd<i8,64> {
+    let b = [0u8;64]
+    std.simd.i32x16.splat(v).store(mut b,0)
+    std.simd.i8x64.load(b,0)
+}
+
+@inline(always)
+priv fn ints(v: i32) -> simd<i32,16> { std.simd.i32x16.splat(v) }
+
+@inline(always)
+priv fn dense_floats(x: simd<i32,16>) -> simd<f32,16> {
+    let v = x.to_array()
+    std.simd.f32x16.from_array([
+        v[0].to_f32(),v[1].to_f32(),v[2].to_f32(),v[3].to_f32(),
+        v[4].to_f32(),v[5].to_f32(),v[6].to_f32(),v[7].to_f32(),
+        v[8].to_f32(),v[9].to_f32(),v[10].to_f32(),v[11].to_f32(),
+        v[12].to_f32(),v[13].to_f32(),v[14].to_f32(),v[15].to_f32()])
+}
+
+priv fn upper(w: [u8], at: u64) -> simd<u8,64> {
+    let bytes = [0u8;64]
+    (std.simd.i32x16.load(w,at) >> std.simd.i32x16.splat(4)).store(mut bytes,0)
+    std.simd.u8x64.load(bytes,0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn strip(w: [u8], xs: [Input], four: bool, nt: u64,
+              out: [std.sync.Atomic<u32>], base: u64, stride: u64) {
+    let y = [std.simd.f32x16.splat(0.0); 16]
+    let step = if four { D4_BLOCK } else { D8_BLOCK }
+    let limit = std.simd.f32x16.splat(if four { 7.0f32 } else { 127.0f32 })
+    let mask = std.simd.u8x64.splat(15)
+    for k in 0..(w.len()/step) {
+        let block = w[k*step..(k+1)*step]
+        let a = [std.simd.i32x16.splat(0); 16]
+        for t in 0..nt { a[t] = ints(xs[t].panel[18*k+16]) }
+        for j in 0..(if four { 8u64 } else { 16u64 }) {
+            let p = 32+64*j
+            let bytes = std.simd.u8x64.load_ahead(w,k*step+p)
+            let low = if four { bytes & mask } else { bytes }
+            let high = if four { upper(block,p) & mask } else { bytes }
+            for t in 0..nt {
+                let i = 18*k + (if four { 2*j } else { j })
+                a[t] = std.simd.u8x64.usdot(a[t],low,broadcast(xs[t].panel[i]))
+                if four { a[t] = std.simd.u8x64.usdot(a[t],high,broadcast(xs[t].panel[i+1])) }
+            }
+        }
+        let peak = [0.0f32;16]
+        for i in 0..16 { peak[i] = wbf(block,2*i) }
+        // A division, as in the packer: a reciprocal would round twice.
+        let scale = std.simd.f32x16.from_array(peak)/limit
+        for t in 0..nt {
+            let s = std.f32.from_bits(xs[t].panel[18*k+17].to_u32())
+            y[t] = std.simd.f32x16.fma(dense_floats(a[t])*std.simd.f32x16.splat(s),scale,y[t])
+        }
+    }
+    for t in 0..nt {
+        let values = y[t].to_array()
+        for i in 0..16 { out[base+t*stride+i].store(values[i].to_bits(),.Relaxed) }
+    }
+}
+
+@inline(always)
+priv fn dense(w: [u8], xs: [Input], four: bool, out: [std.sync.Atomic<u32>], base: u64, stride: u64) {
+    let k: u64 = 0
+    while k < xs.len() {
+        let left = xs.len()-k
+        if left >= 16 { strip(w,xs[k..],four,16,out,base+k*stride,stride); k += 16 }
+        else if left >= 8 { strip(w,xs[k..],four,8,out,base+k*stride,stride); k += 8 }
+        else if left >= 4 { strip(w,xs[k..],four,4,out,base+k*stride,stride); k += 4 }
+        else if left >= 2 { strip(w,xs[k..],four,2,out,base+k*stride,stride); k += 2 }
+        else { strip(w,xs[k..],four,1,out,base+k*stride,stride); k += 1 }
+    }
+}
+/// Rows owned by one lane, reused across all table inputs. Retain the
+/// original per-row reduction tree and the packed path's scale boundaries.
+pub fn table_rows(d: [u8], t: ds.Tensor, x: [u16], nt: u64, lo: u64, hi: u64,
+                  out: [std.sync.Atomic<u32>], base: u64) {
+    let n = t.cols
+    if t.kind == F4 {
+        let v = Input.new()
+        for j in 0..nt { v.quantize(x[j*n..(j+1)*n],j,nt) }
+        fast_rows(d,t,v,nt,lo,hi,out,base,t.rows)
+        return
+    }
+    if nt == 1 { rows(d,t,x,lo,hi,out,base); return }
+    if t.kind == ds.BF16 && X86 && !ZEN && n%32 == 0 {
+        // Expand each weight once. Four 8-wide accumulators reproduce dot_bf.
+        let wide = Vec.filled<f32>(nt*n,0.0)
+        widen_bf(x,mut wide)
+        for r in lo..hi {
+            let acc = [std.simd.f32x8.splat(0.0);128]
+            for k in 0..n/32 {
+                let v = [0.0f32;32]
+                for i in 0..32 { v[i] = wbf(d,t.at+2*(r*n+k*32+i)) }
+                let a = std.simd.f32x8.load_slice(v,0)
+                let b = std.simd.f32x8.load_slice(v,8)
+                let c = std.simd.f32x8.load_slice(v,16)
+                let e = std.simd.f32x8.load_slice(v,24)
+                for j in 0..nt {
+                    let i = j*n+k*32
+                    acc[4*j] = a.fma(std.simd.f32x8.load_slice(wide,i),acc[4*j])
+                    acc[4*j+1] = b.fma(std.simd.f32x8.load_slice(wide,i+8),acc[4*j+1])
+                    acc[4*j+2] = c.fma(std.simd.f32x8.load_slice(wide,i+16),acc[4*j+2])
+                    acc[4*j+3] = e.fma(std.simd.f32x8.load_slice(wide,i+24),acc[4*j+3])
+                }
+            }
+            for j in 0..nt {
+                let v = (acc[4*j]+acc[4*j+2])+(acc[4*j+1]+acc[4*j+3])
+                out[base+j*t.rows+r].store(horizontal(v,false).to_bits(),.Relaxed)
+            }
+        }
+        return
+    }
+    let r = lo
+    while r < hi {
+        let block = if t.kind == ds.moe.PACKED8 { 32u64 } else { 1u64 }
+        let end = std.num.min(hi,(r/block+1)*block)
+        let j: u64 = 0
+        if ZEN && t.kind == ds.BF16 && n%64 == 0 {
+            while j+4 <= nt {
+                table_four(d[t.at+2*r*n..t.at+2*(r+1)*n],x[j*n..(j+4)*n],n,out,base+j*t.rows+r,t.rows)
+                j += 4
+            }
+        }
+        while j < nt {
+            rows(d,t,x[j*n..(j+1)*n],r,end,out,base+j*t.rows)
+            j += 1
+        }
+        r = end
+    }
+}
+
+@target_feature(x86: "avx512_bf16")
+priv fn table_four(d: [u8], x: [u16], n: u64, out: [std.sync.Atomic<u32>], base: u64, stride: u64) {
+    let a = [std.simd.f32x16.splat(0.0);4]
+    let b = a
+    for k in 0..n/64 {
+        let u = std.simd.u8x64.load(d,128*k)
+        let v = std.simd.u8x64.load(d,128*k+64)
+        for j in 0..4 {
+            a[j] = std.simd.f32x16.bfdot(a[j],u,input32(x,j*n+64*k))
+            b[j] = std.simd.f32x16.bfdot(b[j],v,input32(x,j*n+64*k+32))
+        }
+    }
+    for j in 0..4 {
+        let y = (sum16(a[j]).to_f64()+sum16(b[j]).to_f64()).to_f32()
+        out[base+j*stride].store(y.to_bits(),.Relaxed)
+    }
+}
+
+// One VNNI accumulator per row. Each plane holds four adjacent
+// dimensions of 16 keys. Subtract the unsigned key bias once per head.
+@overflow(wrap)
+pub fn index_panel(keys: [u8], q: [i32], factors: [f32], mut scores: [f32]) {
+    let sum = std.simd.f32x16.splat(0.0)
+    for h in 0..factors.len() {
+        let a = ints(q[33*h+32])
+        for j in 0..32 {
+            a = std.simd.u8x64.usdot(a, std.simd.u8x64.load(keys, 64*j), broadcast(q[33*h+j]))
+        }
+        let positive = std.simd.i32x16.select(a > ints(0), a, ints(0))
+        sum = std.simd.f32x16.fma(dense_floats(positive), std.simd.f32x16.splat(factors[h]), sum)
+    }
+    let v = sum.to_array()
+    for i in 0..16 { scores[i] = v[i] }
+}

@@ -1,0 +1,13 @@
+namespace experts;
+
+// Software model for hosts without VBMI. usdot already has a portable lowering.
+priv fn permute(a: simd<u8,64>, idx: simd<u8,64>, b: simd<u8,64>) -> simd<u8,64> {
+    let x = a.to_array()
+    let y = b.to_array()
+    let z = idx.to_array()
+    for i in 0..64 {
+        let j = z[i].to_u64()&127
+        z[i] = if j<64 { x[j] } else { y[j-64] }
+    }
+    std.simd.u8x64.from_array(z)
+}

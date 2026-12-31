@@ -1,0 +1,142 @@
+namespace ds.plan;
+
+// Which bytes of the model files each stage of a relay needs, and how much memory. Only the
+// headers of the files are read, so this runs before any weights are fetched: the files
+// may be cut anywhere after their headers.
+//
+// A stage runs from files that have their full size but only its ranges filled in, the rest
+// being holes that take no disk space. Parts without a range need not exist.
+//
+// memory.buffers holds the places of all CHATS (relay --chats), per_chat what each adds.
+//
+// With +spark behind STAGES, stage 0 also gets the output matrix, which the drafter (spark.blood) shares
+// with the model, and the last stage's results carry states. The drafter itself, a file of its own, is not counted.
+
+pub const USAGE: str = "       layer plan MODEL STAGES|0,CUT,..,END[+spark] [MAX_POS [BACK [LANES [CHATS [TOGETHER]]]]] [--head full|short|check]   what each stage of a relay needs, as JSON"
+
+@derive(Copy)
+priv struct Range { part: u64, from: u64, to: u64 }
+
+/// Adds the bytes [at, at + len) of the files, at being a place (parts.blood).
+priv fn add(mut out: [Vec<Range>], at: u64, len: u64) {
+    if len == 0 { return }
+    let part = at >> ds.parts.SHIFT
+    let from = at & ((1 << ds.parts.SHIFT) - 1)
+    out[part].push(Range { part, from, to: from + len })
+}
+
+/// In order, with those joined that have only padding between them.
+priv fn joined(all: [Range], pad: u64) -> Vec<Range> {
+    let v = all.to_vec()
+    v.sort_by_key(|r: Range| -> u64 { r.from })
+    let out: Vec<Range> = []
+    for r in v {
+        let n = out.len()
+        if n > 0 && r.from < out[n - 1].to + pad { out[n - 1].to = std.num.max(out[n - 1].to, r.to) }
+        else { out.push(r) }
+    }
+    out
+}
+
+priv fn list(v: [u64]) -> str {
+    let s = ""
+    for x in v { s = if s == "" { "$x" } else { "$s,$x" } }
+    "[$s]"
+}
+
+priv fn quoted(s: str) -> str {
+    let bytes: [u8] = s
+    let from: u64 = 0
+    for i in 0..bytes.len() { if bytes[i] == 47 { from = i + 1 } }      // the name without its directory
+    let out: Vec<u8> = [34]
+    for b in bytes[from..bytes.len()] {
+        if b == 34 || b == 92 { out.push(92) }
+        out.push(if b < 32 { 63 } else { b })
+    }
+    out.push(34)
+    std.text.from_utf8_lossy(out)
+}
+
+/// One-token steps a stage computes in one go unless it is told otherwise.
+pub fn together(chats: u64, last: bool) -> u64 { if chats == 1 { 1 } else if last { 16 } else { 4 } }
+
+/// together: 0 leaves it to every stage.
+priv fn text(path: str, split: str, max_pos: u64, back: u64, lanes: u64, chats: u64, together: u64, head_name: str) -> str
+        needs { std.sys.Fs, std.tasks.Tasks } fails { ds.BadModel, std.sys.IoError } {
+    let head_mode = if head_name == "" { ds.quick.mode()? } else { ds.quick.parse(head_name)? }
+    let p = ds.parts.Parts.open_heads(path)?
+    let spark = split.ends_with("+spark")
+    let stages = if spark { split[0..(split.len() - 6)].clone() } else { split.clone() }
+    let plain = ds.Want { weights: false, embd: true, head_out: true, raw: false }
+    let layers = ds.read_layers(mut p, 0, 0, plain)?.hp.layers
+    let cuts: Vec<u64> = []
+    if stages.contains(",") { for c in stages.split(",") { cuts.push(std.num.parse_u64(c) ?? 9999) } }
+    else {
+        let n = std.num.parse_u64(stages) ?? 0
+        if n == 0 || n > layers { fail ds.BadModel { what: "$layers layers cannot be split into $stages stages" } }
+        for i in 0..(n + 1) { cuts.push(i*layers/n) }
+    }
+    if cuts[0] != 0 || cuts[cuts.len() - 1] != layers { fail ds.BadModel { what: "the stages must cover layers 0 to $layers" } }
+    for i in 1..cuts.len() { if cuts[i] <= cuts[i - 1] { fail ds.BadModel { what: "the stages must have rising layer numbers" } } }
+
+    let out = "{\n\"layers\": $layers, \"max_pos\": $max_pos, \"back\": $back, \"lanes\": $lanes, \"chats\": $chats, \"together\": ${if together > 0 { together } else { ds.plan.together(chats, false) }},\n\"parts\": ["
+    for i in 0..p.list.len() {
+        let q = p.list[i]
+        let head = if q.size == q.info.header_end { q.size } else { q.info.data_offset }
+        out = "$out${if i > 0 { "," } else { "" }}\n  {\"part\": ${i + 1}, \"file\": ${quoted(q.name)}, \"here\": ${p.files[i] >= 0}, \"size\": ${q.size}, \"header\": $head}"
+    }
+    out = "$out\n],\n\"stages\": ["
+    let raw_engram = p.find("per_layer_token_embd.weight")?
+    for i in 1..cuts.len() {
+        let m = ds.read_dense(mut p, cuts[i - 1], cuts[i], plain, spark && i == 1, 0, head_mode, [0,0,0,6])?
+        let hp = m.hp
+        let need: Vec<Vec<Range>> = [[] for q in p.list]
+        let engrams: Vec<u64> = []
+        for li in 0..m.layers.len() {
+            for t in m.layers[li].t { add(mut need, t.at, t.len) }
+            if m.layers[li].engram < 0 { continue }
+            let (from, to) = ds.engram_part(m.engram_offsets, m.engram_primes, hp, m.layers[li].engram.to_u64())
+            let tbl = if raw_engram is .Some(t) { t } else { m.engram_table }
+            if to > tbl.len { fail ds.BadModel { what: "the Engram table is smaller than its hash heads" } }
+            add(mut need, tbl.at + from, to - from)
+            engrams.push(m.first + li)
+        }
+        for t in [m.embd, m.out_norm, m.out] { add(mut need, t.at, t.len) }
+        let ranges = ""
+        let disk: u64 = 0
+        for q in 0..need.len() {
+            if q > 0 && need[q].len() == 0 { continue }
+            let info = p.list[q].info
+            need[q].push(Range { part: q, from: 0, to: std.num.min(info.data_offset, p.list[q].size) })
+            for r in joined(need[q], info.alignment) {
+                ranges = "$ranges${if ranges == "" { "" } else { "," }}\n    {\"part\": ${q + 1}, \"from\": ${r.from}, \"to\": ${r.to}}"
+                disk += r.to - r.from
+            }
+        }
+        // The arrays as the stage makes them, only without weights.
+        let buffers = ds.layer.buffers(m, lanes, max_pos, back, chats, if together > 0 { together } else { ds.plan.together(chats, m.last == layers) })
+        let extra = ds.load.experts_extra(hp, lanes)
+        let state = if m.last < layers { ds.hop.Plan.new(m, m.last).size(max_pos - 1, 1) } else if spark { ds.wire.result_size(ds.wire.WANT_STATES, 1, ds.layer.tap_bytes(hp)) } else { 16u64 }
+        let reads = engrams.len()*(hp.gram - 1)*hp.hashes
+        out = "$out${if i > 1 { "," } else { "" }}\n  {\"stage\": ${i - 1}, \"first\": ${m.first}, \"end\": ${m.last}, \"disk\": $disk,\n   \"memory\": {\"weights\": ${m.held}, \"buffers\": $buffers, \"per_chat\": ${ds.layer.chat_bytes(m, lanes, max_pos, back)}, \"loading\": $extra, \"peak\": ${m.held + std.num.max(buffers, extra)}},\n   \"engram\": {\"layers\": ${list(engrams)}, \"reads_per_token\": $reads, \"bytes_per_token\": ${reads*2*hp.row_width}},\n   \"sent_per_token\": $state,\n   \"ranges\": [$ranges]}"
+    }
+    "$out\n]\n}\n"
+}
+
+priv fn num(args: [str], i: u64, other: u64) -> u64 { if i < args.len() { std.num.parse_u64(args[i]) ?? other } else { other } }
+
+/// layer plan ...: args are those after "plan".
+pub fn main(raw: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let option = raw.len() >= 4 && raw[raw.len()-2] == "--head"
+    let head_name = if option { raw[raw.len()-1] } else { "" }
+    let args = raw[0..(if option { raw.len()-2 } else { raw.len() })]
+    if args.len() > 7 || (option && head_name == "") { std.sys.Stdio.eprintln(USAGE); return 2 }
+    let max_pos = std.num.max(num(args, 2, 4096), 1u64)
+    let chats = std.num.max(num(args, 5, 1), 1u64)
+    let out = try { text(args[0], args[1], max_pos, num(args, 3, 32), std.num.max(num(args, 4, std.tasks.Tasks.width()), 1u64), chats, std.num.min(num(args, 6, 0), ds.layer.MAX_T), head_name)? } catch {
+        ds.BadModel { what } => { std.sys.Stdio.eprintln("bad model: $what"); return 1 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read model"); return 1 },
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}

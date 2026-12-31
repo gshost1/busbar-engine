@@ -1,0 +1,65 @@
+namespace ds.guess;
+
+// Guesses the next tokens without a model: finds the last place where the latest tokens stood
+// before and proposes what followed there. Good for text that repeats itself; a wrong guess
+// costs a rollback and never changes the output.
+//
+// It can work beside the drafter (spark.blood). Then a copy may also begin behind guesses that are
+// still on their way, as the drafter keeps some there all the time.
+
+pub struct Lookup {
+    most: u64       // longest n-gram compared; 0: off
+    least: u64      // shortest one that is good enough
+    depth: u64      // most tokens guessed ahead of the last real one
+    from: u64       // the next guess is a copy of the token here
+    made: u64       // tokens proposed
+    none: u64       // lookups that found nothing
+    tried: u64      // tokens there at the last lookup that found nothing, so it is not repeated
+    copying: bool   // the last of the tokens is a guess made here, and the next one follows it at from
+}
+
+pub fn Lookup.new(most: u64, least: u64, depth: u64) -> Lookup {
+    Lookup { most, least: std.num.clamp(least, 1u64, std.num.max(most, 1u64)), depth, from: 0, made: 0, none: 0, tried: 0, copying: false }
+}
+
+/// Position after the longest n-gram, of at most `most` tokens, that equals the end of toks; the
+/// latest one if several are as long.
+pub fn after_match(toks: [u64], most: u64, least: u64) -> Option<u64> {
+    let len = toks.len()
+    let best: u64 = 0
+    let found: u64 = 0
+    let end = len
+    while end > 1 && best < most {
+        end -= 1                    // an earlier n-gram ends before toks[end]
+        let n: u64 = 0
+        while n < most && n < end && toks[end - 1 - n] == toks[len - 1 - n] { n += 1 }
+        if n > best { best = n; found = end }
+    }
+    if best >= least { .Some(found) } else { .None }
+}
+
+/// The token to run after toks, of which the first good are real and the others guesses. None:
+/// nothing to propose, or enough guesses are on their way.
+pub fn Lookup.next(mut g: Lookup, toks: [u64], good: u64) -> Option<u64> {
+    if g.most == 0 || toks.len() >= good + g.depth { return .None }
+    if toks.len() == good || !g.copying {
+        if g.tried == toks.len() { return .None }
+        if after_match(toks, g.most, g.least) is .Some(at) { g.from = at } else {
+            g.none += 1
+            g.tried = toks.len()
+            g.copying = false
+            return .None
+        }
+        g.copying = true
+    }
+    let t = toks[g.from]            // from is behind the end, so a loop shorter than depth goes on
+    g.from += 1
+    g.made += 1
+    .Some(t)
+}
+
+/// The end of the tokens is not a copy made here any more: a guess was wrong, or came from elsewhere.
+pub fn Lookup.broken(mut g: Lookup) {
+    g.copying = false
+    g.tried = 0
+}

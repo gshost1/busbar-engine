@@ -1,0 +1,63 @@
+--- a/std/simd.blood
++++ b/std/simd.blood
+@@ -1492,3 +1492,33 @@
+ /// Each four bytes contain two little-endian BF16 values. Accumulate high
+ /// first with round-to-nearest-even and DAZ/FTZ. Requires AVX512BF16.
+ pub fn std.simd.f32x16.bfdot(acc: simd<f32, 16>, a: simd<u8, 64>, b: simd<u8, 64>) -> simd<f32, 16> = @intrinsic("simd_bfdot");
++
++/// Exact FP8 block products and scaled FP4 accumulation.
++pub fn std.simd.f64x8.splat(x: f64) -> simd<f64, 8> = @intrinsic("simd_splat");
++pub fn std.simd.f64x8.load(bytes: [u8], at: u64) -> simd<f64, 8> = @intrinsic("simd_load");
++pub fn std.simd.f64x8.load_slice(xs: [f64], at: u64) -> simd<f64, 8> = @intrinsic("simd_load_slice");
++pub fn std.simd.f64x8.to_array(v: simd<f64, 8>) -> [f64; 8] = @intrinsic("simd_to_array");
++pub fn std.simd.f64x8.fma(a: simd<f64, 8>, b: simd<f64, 8>, c: simd<f64, 8>) -> simd<f64, 8> = @intrinsic("simd_fma");
++pub fn std.simd.f32x16.from_array(a: [f32; 16]) -> simd<f32, 16> = @intrinsic("simd_from_array");
++pub fn std.simd.f32x16.load(bytes: [u8], at: u64) -> simd<f32, 16> = @intrinsic("simd_load");
++pub fn std.simd.f32x16.fma(a: simd<f32, 16>, b: simd<f32, 16>, c: simd<f32, 16>) -> simd<f32, 16> = @intrinsic("simd_fma");
++
++/// Hint 8 KiB ahead within the slice, falling back to the loaded line.
++pub fn std.simd.u8x64.load_ahead(bytes: [u8], at: u64) -> simd<u8, 64> = @intrinsic("simd_load_ahead");
++pub fn std.simd.u8x64.load_nta(bytes: [u8], at: u64) -> simd<u8, 64> = @intrinsic("simd_load_no_l3");
++
++priv fn cells_ptr(cells: [std.sync.Atomic<u16>]) -> u64 = @intrinsic("rt_slice_ptr");
++// The bytes borrow from this value, so they cannot leave load_settled.
++priv struct CellsAt { addr: u64 }
++@overflow(trap)
++priv fn cells_bytes(owner: CellsAt, addr: u64, len: u64) -> [u8] = @intrinsic("rt_slice_from_parts");
++
++/// Lanes 0..15 from cells[at..at+16] as one plain load. No thread may store to these cells at the
++/// same time: the last store must happen before the load, and the load before the next store, as
++/// by a barrier. Without that use Atomic.load, which the compiler never merges into a vector.
++@inline(always)
++pub fn std.simd.u16x16.load_settled(cells: [std.sync.Atomic<u16>], at: u64) -> simd<u16, 16> {
++    let part = cells[at..(at + 16)]
++    let owner = CellsAt { addr: cells_ptr(part) }
++    std.simd.u16x16.load(cells_bytes(owner, owner.addr, 32), 0)
++}
+--- a/std/bytes.blood
++++ b/std/bytes.blood
+@@ -3299,3 +3299,24 @@
+     defer { v = std.mem.replace<std.bytes.Bytes>(mut tmp, std.bytes.Bytes.new()).into_vec(); };
+     tmp.read_at(raw, at, len)?
+ }
++
++priv fn weight_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
++
++/// Advise only whole Linux pages inside this allocation. The aligned
++/// endpoints are for matching VMAs in smaps, never for dereferencing.
++pub fn std.bytes.weight_pages(s: [u8], collapse: bool) -> [u64; 2] {
++    if !std.os.linux() || s.len() < 2097152 { return [0, 0] }
++    let ptr = weight_ptr(s)
++    let lo = (ptr + 4095)/4096*4096
++    let hi = (ptr + s.len())/4096*4096
++    std.rt.read_map_advise_raw(lo, hi-lo, 14) ?? ()
++    // MADV_COLLAPSE is synchronous. Only request it explicitly.
++    if collapse { std.rt.read_map_advise_raw(lo, hi-lo, 25) ?? () }
++    [lo, hi]
++}
++
++/// Before the first file read, advise the reserved bytes without
++/// publishing uninitialized storage to the caller.
++pub fn std.bytes.Bytes.advise_weights(b: std.bytes.Bytes) {
++    let _ = std.bytes.weight_pages(b.data.slice_u8(0, b.cap()), false)
++}
